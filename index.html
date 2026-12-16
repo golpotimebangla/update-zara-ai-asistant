@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <script>
+      (function () {
+        var isExt = function (src, err) {
+          if (typeof src === 'string' && /^(chrome|moz|safari)-extension:\/\//.test(src)) return true;
+          var stack = err && typeof err === 'object' && 'stack' in err ? String(err.stack || '') : '';
+          return /(chrome|moz|safari)-extension:\/\//.test(stack);
+        };
+        window.addEventListener(
+          'error',
+          function (e) {
+            if (isExt(e.filename, e.error)) {
+              e.preventDefault();
+              e.stopImmediatePropagation();
+            }
+          },
+          true,
+        );
+        window.addEventListener(
+          'unhandledrejection',
+          function (e) {
+            if (isExt('', e.reason)) {
+              e.preventDefault();
+              e.stopImmediatePropagation();
+            }
+          },
+          true,
+        );
+      })();
+    </script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#040914" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="ZARA AI" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <title>ZARA AI — Personal Assistant &amp; Multi-Brain Workspace</title>
+    <meta
+      name="description"
+      content="ZARA AI is a full-stack personal assistant workspace with multi-brain failover, Bengali and English voice studio, memory core, smart tools, and remote Android access."
+    />
+    <meta property="og:title" content="ZARA AI — Personal Assistant &amp; Multi-Brain Workspace" />
+    <meta
+      property="og:description"
+      content="ZARA AI is a full-stack personal assistant workspace with multi-brain failover, Bengali and English voice studio, memory core, smart tools, and remote Android access."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

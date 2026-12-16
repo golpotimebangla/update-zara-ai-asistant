@@ -1,0 +1,286 @@
+const { app, BrowserWindow, session, shell, dialog, ipcMain } = require('electron');
+const path = require('path');
+const net = require('net');
+const http = require('http');
+const { pathToFileURL } = require('url');
+
+let mainWindow = null;
+let closingConfirmed = false;
+let isShuttingDown = false;
+let fadeTimer = null;
+
+function clearFadeTimer() {
+  if (fadeTimer) {
+    clearInterval(fadeTimer);
+    fadeTimer = null;
+  }
+}
+
+function animateWindowOpacity(win, from, to, durationMs, onDone) {
+  clearFadeTimer();
+  if (!win || win.isDestroyed()) {
+    onDone?.();
+    return;
+  }
+  const steps = Math.max(8, Math.round(durationMs / 16));
+  let step = 0;
+  try {
+    win.setOpacity(from);
+  } catch {
+    onDone?.();
+    return;
+  }
+  fadeTimer = setInterval(() => {
+    if (!win || win.isDestroyed()) {
+      clearFadeTimer();
+      onDone?.();
+      return;
+    }
+    step += 1;
+    const t = Math.min(1, step / steps);
+    // Cubic ease-out
+    const eased = 1 - Math.pow(1 - t, 3);
+    const nextOpacity = from + (to - from) * eased;
+    try {
+      win.setOpacity(Math.max(0, Math.min(1, nextOpacity)));
+    } catch {
+      clearFadeTimer();
+      onDone?.();
+      return;
+    }
+    if (t >= 1) {
+      clearFadeTimer();
+      onDone?.();
+    }
+  }, 16);
+}
+
+function findFreePort(preferredPort = 3000) {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.on('error', () => {
+      const fallback = net.createServer();
+      fallback.unref();
+      fallback.on('error', reject);
+      fallback.listen(0, '127.0.0.1', () => {
+        const addr = fallback.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 3000;
+        fallback.close(() => resolve(port));
+      });
+    });
+    server.listen(preferredPort, '127.0.0.1', () => {
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : preferredPort;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+function waitForServer(url, timeoutMs = 15000) {
+  const started = Date.now();
+  return new Promise((resolve, reject) => {
+    const attempt = () => {
+      const req = http.get(`${url}/api/version`, (res) => {
+        res.resume();
+        if (res.statusCode && res.statusCode >= 200 && res.statusCode < 500) {
+          resolve();
+        } else if (Date.now() - started > timeoutMs) {
+          reject(new Error(`Server responded with ${res.statusCode}`));
+        } else {
+          setTimeout(attempt, 200);
+        }
+      });
+      req.on('error', () => {
+        if (Date.now() - started > timeoutMs) {
+          reject(new Error('Timed out waiting for local ZARA server'));
+        } else {
+          setTimeout(attempt, 200);
+        }
+      });
+    };
+    attempt();
+  });
+}
+
+async function startEmbeddedServer() {
+  const port = await findFreePort(3000);
+  const appRoot = path.resolve(__dirname, '..');
+  const distDir = path.join(appRoot, 'dist');
+  const serverEntry = path.join(appRoot, 'dist-server', 'server.mjs');
+  const dataDir = path.join(app.getPath('userData'), 'data');
+
+  process.env.NODE_ENV = 'production';
+  process.env.HOST = '127.0.0.1';
+  process.env.PORT = String(port);
+  process.env.ZARA_DATA_DIR = dataDir;
+  process.env.ZARA_DIST_DIR = distDir;
+  if (!process.env.APP_URL) {
+    process.env.APP_URL = `http://127.0.0.1:${port}`;
+  }
+
+  globalThis.__zaraElectronShell = shell;
+  await import(pathToFileURL(serverEntry).href);
+  const baseUrl = `http://127.0.0.1:${port}`;
+  await waitForServer(baseUrl);
+  return baseUrl;
+}
+
+function finalizeWindowClose() {
+  if (closingConfirmed) return;
+  closingConfirmed = true;
+  clearFadeTimer();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.destroy();
+  }
+}
+
+function createWindow(serverUrl) {
+  closingConfirmed = false;
+  isShuttingDown = false;
+
+  mainWindow = new BrowserWindow({
+    width: 1320,
+    height: 840,
+    minWidth: 540,
+    minHeight: 420,
+    resizable: true,
+    minimizable: true,
+    maximizable: true,
+    show: false,
+    opacity: 0,
+    title: 'ZARA AI — Personal Assistant',
+    backgroundColor: '#040914',
+    autoHideMenuBar: true,
+    icon: path.join(__dirname, '..', 'public', 'pwa-512x512.png'),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  mainWindow.once('ready-to-show', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.show();
+    animateWindowOpacity(mainWindow, 0, 1, 260);
+  });
+
+  mainWindow.on('close', (ev) => {
+    if (closingConfirmed) return;
+    ev.preventDefault();
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+
+    try {
+      mainWindow.webContents.send('zara:app-closing');
+    } catch {
+      // Ignore if renderer already detached
+    }
+
+    // Smoothly fade window out while renderer plays closing collapse animation
+    animateWindowOpacity(mainWindow, 1, 0, 400);
+    setTimeout(() => {
+      finalizeWindowClose();
+    }, 440);
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (
+      url.startsWith(serverUrl) ||
+      /accounts\.google\.com|facebook\.com|instagram\.com|threads\.net|twitter\.com|x\.com|linkedin\.com|tiktok\.com|discord\.com|reddit\.com/i.test(
+        url,
+      )
+    ) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 620,
+          height: 760,
+          autoHideMenuBar: true,
+          backgroundColor: '#040914',
+        },
+      };
+    }
+    void shell.openExternal(url);
+    return { action: 'deny' };
+  });
+
+  void mainWindow.loadURL(serverUrl);
+  mainWindow.on('closed', () => {
+    clearFadeTimer();
+    mainWindow = null;
+  });
+}
+
+ipcMain.on('zara:request-close', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.close();
+  }
+});
+
+ipcMain.on('zara:confirm-close', () => {
+  finalizeWindowClose();
+});
+
+ipcMain.on('zara:set-window-size', (_ev, mode) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mode === 'compact') {
+    if (mainWindow.isMaximized()) mainWindow.unmaximize();
+    mainWindow.setSize(780, 560, true);
+    mainWindow.center();
+  } else if (mode === 'standard') {
+    if (mainWindow.isMaximized()) mainWindow.unmaximize();
+    mainWindow.setSize(1280, 820, true);
+    mainWindow.center();
+  } else if (mode === 'expanded') {
+    if (mainWindow.isMaximized()) {
+      mainWindow.unmaximize();
+    } else {
+      mainWindow.maximize();
+    }
+  }
+});
+
+app.whenReady().then(async () => {
+  const allowedPermissions = new Set([
+    'media',
+    'microphone',
+    'camera',
+    'notifications',
+    'geolocation',
+    'clipboard-sanitized-write',
+    'mediaKeySystem',
+  ]);
+  session.defaultSession.setPermissionCheckHandler((_webContents, permission) =>
+    allowedPermissions.has(permission),
+  );
+  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+    callback(allowedPermissions.has(permission));
+  });
+
+  try {
+    const serverUrl = await startEmbeddedServer();
+    createWindow(serverUrl);
+  } catch (err) {
+    dialog.showErrorBox(
+      'ZARA AI Startup Error',
+      err instanceof Error ? err.message : 'Unable to start ZARA AI local server.',
+    );
+    app.quit();
+  }
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      const port = process.env.PORT || '3000';
+      createWindow(`http://127.0.0.1:${port}`);
+    }
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});

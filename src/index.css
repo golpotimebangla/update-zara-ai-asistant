@@ -1,0 +1,252 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  --zara-accent: #22d3ee;
+  --zara-secondary: #2dd4bf;
+  --zara-surface: #060e1c;
+  --zara-canvas: #040914;
+  --zara-glow: 1;
+  --zara-radius: 12px;
+  --zara-font-scale: 1;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    font-size: calc(16px * var(--zara-font-scale, 1));
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+@keyframes zara-msg-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes zara-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes zara-ring-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes zara-ring-spin-rev {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes zara-scanline {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.6;
+  }
+  80% {
+    opacity: 0.6;
+  }
+  100% {
+    transform: translateY(100vh);
+    opacity: 0;
+  }
+}
+
+@keyframes zara-pcb-flow {
+  from {
+    stroke-dashoffset: 36;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes zara-module-sweep {
+  0% {
+    transform: translateX(-140%) skewX(-18deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.72;
+  }
+  70% {
+    opacity: 0.72;
+  }
+  100% {
+    transform: translateX(260%) skewX(-18deg);
+    opacity: 0;
+  }
+}
+
+@keyframes zara-node-breathe {
+  0%,
+  100% {
+    transform: translateY(0px);
+    filter: drop-shadow(0 0 0px rgba(34, 211, 238, 0));
+  }
+  50% {
+    transform: translateY(-2px);
+    filter: drop-shadow(0 0 10px rgba(34, 211, 238, 0.28));
+  }
+}
+
+.animate-zara-msg {
+  animation: zara-msg-in 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-zara-panel {
+  animation: zara-panel-in 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-zara-ring {
+  animation: zara-ring-spin 9s linear infinite;
+}
+
+.animate-zara-ring-rev {
+  animation: zara-ring-spin-rev 13s linear infinite;
+}
+
+.animate-zara-scanline {
+  animation: zara-scanline 1.15s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.animate-zara-pcb-flow {
+  stroke-dasharray: 8 6;
+  animation: zara-pcb-flow 1.15s linear infinite;
+}
+
+.animate-zara-module-sweep {
+  animation: zara-module-sweep 2.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.animate-zara-node-breathe {
+  animation: zara-node-breathe 3.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-zara-ring,
+  .animate-zara-ring-rev,
+  .animate-zara-scanline,
+  .animate-zara-pcb-flow,
+  .animate-zara-module-sweep,
+  .animate-zara-node-breathe {
+    animation: none !important;
+  }
+}
+
+.zara-chat-fade-scroll {
+  mask-image: linear-gradient(to bottom, transparent 0%, black 56px, black 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 56px, black 100%);
+}
+
+.mech-chamfer {
+  clip-path: polygon(
+    14px 0,
+    calc(100% - 14px) 0,
+    100% 14px,
+    100% calc(100% - 14px),
+    calc(100% - 14px) 100%,
+    14px 100%,
+    0 calc(100% - 14px),
+    0 14px
+  );
+}
+
+.mech-chamfer-sm {
+  clip-path: polygon(
+    8px 0,
+    calc(100% - 8px) 0,
+    100% 8px,
+    100% calc(100% - 8px),
+    calc(100% - 8px) 100%,
+    8px 100%,
+    0 calc(100% - 8px),
+    0 8px
+  );
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.zara-prose {
+  font-size: 0.875rem;
+  line-height: 1.65;
+}
+
+.zara-prose p + p {
+  margin-top: 0.65rem;
+}
+
+.zara-prose ul,
+.zara-prose ol {
+  margin: 0.5rem 0;
+  padding-left: 1.25rem;
+}
+
+.zara-prose ul {
+  list-style-type: disc;
+}
+
+.zara-prose ol {
+  list-style-type: decimal;
+}
+
+.zara-prose pre {
+  margin: 0.65rem 0;
+  overflow-x: auto;
+  border-radius: 0.65rem;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: rgba(6, 11, 22, 0.88);
+  padding: 0.75rem 0.9rem;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: #e2e8f0;
+}
+
+.zara-prose code {
+  font-family: var(--font-mono);
+  font-size: 0.82em;
+}
+
+.zara-prose a {
+  color: #22d3ee;
+  text-decoration: underline;
+}

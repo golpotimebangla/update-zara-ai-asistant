@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="42%" r="68%">
+      <stop offset="0%" stop-color="#0b1f3a" />
+      <stop offset="65%" stop-color="#050b18" />
+      <stop offset="100%" stop-color="#02050c" />
+    </radialGradient>
+    <linearGradient id="ring" x1="80" y1="80" x2="432" y2="432" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22d3ee" />
+      <stop offset="50%" stop-color="#3b82f6" />
+      <stop offset="100%" stop-color="#f43f5e" />
+    </linearGradient>
+    <linearGradient id="zgrad" x1="160" y1="150" x2="352" y2="362" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0f2fe" />
+      <stop offset="55%" stop-color="#22d3ee" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+  <circle cx="256" cy="256" r="184" stroke="url(#ring)" stroke-width="14" stroke-opacity="0.9" />
+  <circle cx="256" cy="256" r="146" stroke="#22d3ee" stroke-width="3" stroke-opacity="0.35" stroke-dasharray="12 10" />
+  <path d="M174 176H338L192 336H338" stroke="url(#zgrad)" stroke-width="34" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="348" cy="176" r="10" fill="#f43f5e" />
+</svg>

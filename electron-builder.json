@@ -1,0 +1,37 @@
+{
+  "$schema": "https://raw.githubusercontent.com/electron-user-library/electron-builder/master/packages/app-builder-lib/scheme.json",
+  "appId": "com.jubayed.zara.ai",
+  "productName": "ZARA AI",
+  "copyright": "Copyright © 2026 MD. JUBAYED SULTAN",
+  "directories": {
+    "output": "release"
+  },
+  "asar": false,
+  "files": [
+    "electron/**/*",
+    "dist/**/*",
+    "dist-server/**/*",
+    "public/pwa-512x512.png",
+    "public/icon.svg",
+    "package.json",
+    "!data/**/*",
+    "!.env",
+    "!release/**/*"
+  ],
+  "win": {
+    "icon": "public/pwa-512x512.png",
+    "target": [
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      }
+    ]
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "ZARA AI"
+  }
+}

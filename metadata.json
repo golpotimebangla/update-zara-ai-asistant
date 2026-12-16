@@ -1,0 +1,6 @@
+{
+  "name": "ZARA AI",
+  "description": "Personal assistant workspace with multi-brain failover, Bengali and English voice studio, memory core, smart tools, and remote Android access.",
+  "requestFramePermissions": ["microphone", "camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
