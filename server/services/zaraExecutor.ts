@@ -88,15 +88,68 @@ import {
   inspectZaraConfiguration,
   recordSelfUpdate,
   type ZaraToolExecutionContext,
+  type ZaraToolProgressEvent,
 } from './zaraSelfUpdater.js';
+import {
+  createJarvisRoutine,
+  deleteJarvisRoutine,
+  runJarvisRoutineNow,
+  startJarvisMission,
+  updateJarvisAutonomyConfig,
+  updateJarvisRoutine,
+} from './jarvisEngine.js';
 import { BrainRequestError, type OpenAIMessage } from './openAICompatibleAdapter.js';
 import type {
   AgentProfile,
   BrainProviderId,
   ChatMessage,
+  JarvisProactivityLevel,
   MemoryCategory,
   ToolActionLog,
 } from '../../src/types.js';
+
+export function describeToolStart(name: string, args: Record<string, unknown> = {}): string {
+  switch (name) {
+    case 'pc_find_files':
+      return `ফাইল/ফোল্ডার খুঁজছি: ${String(args.query || '')}`;
+    case 'pc_open_file':
+      return `ফাইল/ফোল্ডার খোলা হচ্ছে: ${String(args.path_or_query || args.path || '')}`;
+    case 'pc_open_app':
+      return `সফটওয়্যার চালু করছি: ${String(args.app || '')}`;
+    case 'pc_close_app':
+      return `সফটওয়্যার বন্ধ করছি: ${String(args.target || '')}`;
+    case 'pc_capture_screen':
+      return 'কম্পিউটারের লাইভ স্ক্রিন দেখছি...';
+    case 'pc_gui_action':
+      return 'সফটওয়্যারের ভেতরে অটোমেশন ধাপ চালাচ্ছি...';
+    case 'pc_automate_goal':
+      return `ভিশন অটোমেশন শুরু: ${String(args.goal || '').slice(0, 60)}`;
+    case 'pc_run_command':
+      return `টার্মিনাল কমান্ড চালাচ্ছি: ${String(args.command || '').slice(0, 50)}`;
+    case 'delegate_to_agent':
+      return `${String(args.agent || 'এজেন্ট')}-কে কাজটি বুঝিয়ে দিচ্ছি...`;
+    case 'open_agent_conference':
+      return 'সকল এজেন্ট নিয়ে লাইভ কনফারেন্স শুরু করছি...';
+    case 'yt_studio_create_project':
+      return 'YT Studio প্রজেক্ট ও স্ক্রিপ্ট তৈরি করছি...';
+    case 'yt_studio_generate_voiceover':
+      return 'YT ভয়েসওভার রেন্ডার করছি...';
+    case 'social_generate_post':
+      return 'সোশ্যাল মিডিয়া পোস্ট ও ক্যাপশন সাজাচ্ছি...';
+    case 'social_publish_post':
+      return 'সোশ্যাল মিডিয়ায় পোস্ট প্রকাশ করছি...';
+    case 'start_autonomous_mission':
+      return `স্বয়ংক্রিয় মিশন শুরু: ${String(args.title || args.goal || '').slice(0, 50)}`;
+    case 'manage_autonomous_routine':
+      return `জার্ভিস রুটিন আপডেট: ${String(args.action || '')}`;
+    case 'update_autonomy_config':
+      return 'জার্ভিস অটোনমি সেটিংস আপডেট করছি...';
+    case 'diagnose_public_service':
+      return `নেটওয়ার্ক ও ডোমেইন চেক করছি: ${String(args.target || '')}`;
+    default:
+      return `${name} টুল চালানো হচ্ছে...`;
+  }
+}
 
 const TEXT_ANSWER_PATTERNS: RegExp[] = [
   /\b(in\s+text|reply\s+in\s+text|answer\s+in\s+text|text\s+ans(?:wer)?|write\s+(?:it\s+)?in\s+text|write\s+it\s+down|show\s+text|text\s+output|text\s+mode)\b/i,
@@ -213,6 +266,10 @@ export function buildZaraSystemInstruction(
     `  * Use update_remote_settings to update WhatsApp phone number, alert call rules, or Android permission flags.`,
     `  * Use call_user_on_whatsapp, send_whatsapp_message, control_android_device, and get_current_datetime for proactive communication and Android control.`,
     `  * Use diagnose_public_service for authorized public DNS, SSL/TLS certificate, HTTP uptime, and security header checks; use trigger_authorized_mesh_node to check or trigger the user's pre-registered authorized servers/webhooks (never unauthorized hacking).`,
+    `  * JARVIS AUTONOMOUS AUTOMATION ENGINE: You are NOT a passive chatbot — you are a true Jarvis autonomous personal assistant:`,
+    `    - For multi-step or long-running goals ("নিজে থেকে কাজ করে দাও", "মিশন চালাও", "ব্যাকগ্রাউন্ডে শেষ করে জানাও", complex workflows), call start_autonomous_mission so ZARA breaks it into steps, executes autonomously, and reports live updates.`,
+    `    - For recurring/scheduled automation ("প্রতিদিন সকাল ৯টায় ব্রিফ দিও", "প্রতি ৩০ মিনিটে চেক করো", "অটো রুটিন বানাও"), call manage_autonomous_routine.`,
+    `    - To change proactivity mode (quiet/balanced/jarvis_full), live voice updates, or system monitoring, call update_autonomy_config.`,
     `- Whenever the user says "তোমার ডিজাইন/রঙ/লেআউট পরিবর্তন করো", "অ্যাভাটার বদলাও", "লাইট/ডার্ক মোড করো", "ভয়েস/টেক্সটে উত্তর দাও", "তোমার ... পরিবর্তন/আপডেট করো", ALWAYS call the matching tool immediately and confirm concisely!`,
   ]
     .filter(Boolean)
@@ -412,6 +469,11 @@ export async function executeZaraToolAsync(
     }
 
     try {
+      context.onProgress?.({
+        stage: `${targetAgent.name} Working`,
+        detail: `${targetAgent.name} এখন কাজটি প্রক্রিয়াকরণ করছে...`,
+        progressPct: 45,
+      });
       const completion = await completeTextWithFailover({
         userPrompt: `ZARA delegated this task to you (${targetAgent.name} — ${targetAgent.role}):\n\n${task}`,
         systemInstruction: targetAgent.systemPrompt + getToolkitGuide(targetAgent.toolkits),
@@ -1230,6 +1292,11 @@ export async function executeZaraToolAsync(
   if (name === 'pc_gui_action') {
     try {
       const steps = Array.isArray(args.steps) ? (args.steps as never[]) : [];
+      context.onProgress?.({
+        stage: 'GUI Steps',
+        detail: `সফটওয়্যারের ভেতরে ${steps.length}টি অ্যাকশন চালানো হচ্ছে...`,
+        progressPct: 50,
+      });
       const out = await performGuiSteps(steps, requestedBy);
       return {
         result: out,
@@ -1248,6 +1315,7 @@ export async function executeZaraToolAsync(
         targetApp: args.target_app ? String(args.target_app) : undefined,
         maxSteps: args.max_steps ? Number(args.max_steps) : 5,
         requestedBy,
+        onProgress: context.onProgress,
       });
       return {
         result: {
@@ -1362,6 +1430,142 @@ export async function executeZaraToolAsync(
     };
   }
 
+  if (name === 'start_autonomous_mission') {
+    const goal = String(args.goal || '').trim();
+    if (!goal) {
+      return {
+        result: { ok: false, error: 'Mission goal is required.' },
+        log: { name, summary: 'মিশনের লক্ষ্য উল্লেখ করা হয়নি' },
+      };
+    }
+    const mission = startJarvisMission({
+      title: args.title ? String(args.title) : undefined,
+      goal,
+      source: 'user',
+    });
+    return {
+      result: {
+        ok: true,
+        missionId: mission.id,
+        title: mission.title,
+        status: mission.status,
+        note: 'Autonomous Jarvis mission launched in the background. Live progress updates and completion announcements will stream automatically.',
+      },
+      log: {
+        name,
+        summary: `স্বয়ংক্রিয় মিশন চালু: ${mission.title}`,
+        data: { missionId: mission.id },
+      },
+    };
+  }
+
+  if (name === 'manage_autonomous_routine') {
+    const action = String(args.action || 'list').toLowerCase();
+    if (action === 'list') {
+      return {
+        result: { ok: true, routines: db.jarvis.routines },
+        log: { name, summary: `অটোনমাস রুটিন তালিকা (${db.jarvis.routines.length}টি)` },
+      };
+    }
+    if (action === 'create') {
+      const prompt = String(args.prompt || '').trim();
+      if (!prompt) {
+        return {
+          result: { ok: false, error: 'Routine prompt is required.' },
+          log: { name, summary: 'রুটিন নির্দেশনা দেওয়া হয়নি' },
+        };
+      }
+      const triggerType =
+        args.trigger_type === 'daily_time' || args.trigger_type === 'event'
+          ? args.trigger_type
+          : 'interval';
+      const routine = createJarvisRoutine({
+        name: String(args.name || 'স্বয়ংক্রিয় রুটিন'),
+        description: args.description ? String(args.description) : undefined,
+        prompt,
+        triggerType,
+        intervalMinutes:
+          args.interval_minutes !== undefined ? Number(args.interval_minutes) : undefined,
+        dailyTime: args.daily_time ? String(args.daily_time) : undefined,
+      });
+      return {
+        result: { ok: true, routine },
+        log: { name, summary: `নতুন রুটিন তৈরি হয়েছে: ${routine.name}` },
+      };
+    }
+    const needle = String(args.id_or_name || args.name || '').trim().toLowerCase();
+    const match = db.jarvis.routines.find(
+      (r) => r.id.toLowerCase() === needle || r.name.toLowerCase().includes(needle),
+    );
+    if (!match) {
+      return {
+        result: { ok: false, error: `No routine matched "${needle}".` },
+        log: { name, summary: 'রুটিন পাওয়া যায়নি' },
+      };
+    }
+    if (action === 'enable' || action === 'disable') {
+      const updated = updateJarvisRoutine(match.id, { enabled: action === 'enable' });
+      return {
+        result: { ok: true, routine: updated },
+        log: {
+          name,
+          summary: `${match.name} রুটিন ${action === 'enable' ? 'চালু' : 'বন্ধ'} করা হয়েছে`,
+        },
+      };
+    }
+    if (action === 'delete') {
+      deleteJarvisRoutine(match.id);
+      return {
+        result: { ok: true, deletedId: match.id },
+        log: { name, summary: `রুটিন মুছে ফেলা হয়েছে: ${match.name}` },
+      };
+    }
+    if (action === 'run_now') {
+      const mission = runJarvisRoutineNow(match.id);
+      return {
+        result: { ok: Boolean(mission), mission },
+        log: { name, summary: `রুটিন তাৎক্ষণিক চালু: ${match.name}` },
+      };
+    }
+    return {
+      result: { ok: false, error: `Unsupported routine action "${action}".` },
+      log: { name, summary: `অজানা রুটিন অ্যাকশন: ${action}` },
+    };
+  }
+
+  if (name === 'update_autonomy_config') {
+    const next = updateJarvisAutonomyConfig({
+      enabled: typeof args.enabled === 'boolean' ? args.enabled : undefined,
+      proactivityLevel:
+        typeof args.proactivity_level === 'string'
+          ? (args.proactivity_level as JarvisProactivityLevel)
+          : undefined,
+      liveVoiceUpdates:
+        typeof args.live_voice_updates === 'boolean' ? args.live_voice_updates : undefined,
+      proactiveCheckInMinutes:
+        typeof args.proactive_check_in_minutes === 'number'
+          ? args.proactive_check_in_minutes
+          : undefined,
+      systemMonitorEnabled:
+        typeof args.system_monitor_enabled === 'boolean'
+          ? args.system_monitor_enabled
+          : undefined,
+      autoExecuteTasks:
+        typeof args.auto_execute_tasks === 'boolean' ? args.auto_execute_tasks : undefined,
+      announceForegroundAppChanges:
+        typeof args.announce_foreground_app_changes === 'boolean'
+          ? args.announce_foreground_app_changes
+          : undefined,
+    });
+    return {
+      result: { ok: true, autonomy: next },
+      log: {
+        name,
+        summary: `জার্ভিস অটোনমি: ${next.enabled ? 'চালু' : 'বন্ধ'} (${next.proactivityLevel})`,
+      },
+    };
+  }
+
   return {
     result: { error: `Unknown tool: ${name}` },
     log: { name, summary: `Unknown tool ${name}` },
@@ -1370,7 +1574,7 @@ export async function executeZaraToolAsync(
 
 /**
  * Executes a complete ZARA turn (used by Android Remote WebSocket commands,
- * live voice call sessions, and WhatsApp webhook voice/text messages)
+ * live voice call sessions, WhatsApp messages, and autonomous Jarvis missions)
  * with Multi-Brain failover + full tool & self-update execution.
  */
 export async function executeZaraTurnWithTools(opts: {
@@ -1381,6 +1585,9 @@ export async function executeZaraTurnWithTools(opts: {
   channelNote?: string;
   channelType?: ZaraToolExecutionContext['channelType'];
   senderPhone?: string;
+  onToolStart?: (toolName: string, detail: string) => void;
+  onToolProgress?: (toolName: string, event: ZaraToolProgressEvent) => void;
+  onToolDone?: (log: ToolActionLog) => void;
 }): Promise<{
   replyText: string;
   toolActions: ToolActionLog[];
@@ -1463,8 +1670,13 @@ export async function executeZaraTurnWithTools(opts: {
         messages,
         getOpenAIToolDefinitions(toolkitDecls),
         async (fnName, fnArgs) => {
-          const executed = await executeZaraToolAsync(fnName, fnArgs, toolContext);
+          opts.onToolStart?.(fnName, describeToolStart(fnName, fnArgs));
+          const executed = await executeZaraToolAsync(fnName, fnArgs, {
+            ...toolContext,
+            onProgress: (ev) => opts.onToolProgress?.(fnName, ev),
+          });
           toolActions.push(executed.log);
+          opts.onToolDone?.(executed.log);
           if (opts.callId) {
             updateCallRecordStatus(opts.callId, {
               appendAction: executed.log.summary,
@@ -1536,8 +1748,13 @@ export async function executeZaraTurnWithTools(opts: {
           for (const call of fnCalls) {
             const fnName = call.name || 'unknown';
             const fnArgs = (call.args || {}) as Record<string, unknown>;
-            const executed = await executeZaraToolAsync(fnName, fnArgs, toolContext);
+            opts.onToolStart?.(fnName, describeToolStart(fnName, fnArgs));
+            const executed = await executeZaraToolAsync(fnName, fnArgs, {
+              ...toolContext,
+              onProgress: (ev) => opts.onToolProgress?.(fnName, ev),
+            });
             toolActions.push(executed.log);
+            opts.onToolDone?.(executed.log);
             if (opts.callId) {
               updateCallRecordStatus(opts.callId, {
                 appendAction: executed.log.summary,

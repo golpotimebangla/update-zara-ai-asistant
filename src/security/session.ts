@@ -1,6 +1,8 @@
 export interface RemoteSession {
   token: string;
   role: 'host' | 'android';
+  relayRoomId?: string;
+  deviceName?: string;
 }
 
 const SERVER_URL_STORAGE_KEY = 'zara_server_url';

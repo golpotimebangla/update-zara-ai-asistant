@@ -11,7 +11,12 @@ import type {
   ChatMessage,
   ChatThread,
   ConferenceSession,
+  JarvisAutonomyConfig,
+  JarvisLiveEvent,
+  JarvisMission,
+  JarvisRoutine,
   MemoryItem,
+  PairedDeviceRecord,
   PcActionRecord,
   PcControlPermissionsConfig,
   SelfUpdateRecord,
@@ -68,6 +73,11 @@ export interface StoreData {
     defaultPhoneNumber: string;
     autoCallOnAlerts: boolean;
     allowCallTaskExecution: boolean;
+    autoStartPublicTunnel?: boolean;
+    publicRelayUrl?: string;
+    relayRoomId?: string;
+    relayHostSecret?: string;
+    pairedDevices?: PairedDeviceRecord[];
     devicePermissions: AndroidPermissionsConfig;
   };
   latestAndroidTelemetry?: AndroidTelemetrySnapshot;
@@ -83,6 +93,12 @@ export interface StoreData {
     permissions: PcControlPermissionsConfig;
     actionLogs: PcActionRecord[];
     allowedBasePaths: string[];
+  };
+  jarvis: {
+    autonomy: JarvisAutonomyConfig;
+    missions: JarvisMission[];
+    routines: JarvisRoutine[];
+    events: JarvisLiveEvent[];
   };
 }
 
@@ -246,6 +262,9 @@ function createInitialStore(): StoreData {
       defaultPhoneNumber: '',
       autoCallOnAlerts: true,
       allowCallTaskExecution: true,
+      autoStartPublicTunnel: false,
+      publicRelayUrl: process.env.ZARA_PUBLIC_RELAY_URL?.trim() || '',
+      pairedDevices: [],
       devicePermissions: {
         deviceControlEnabled: true,
         allowRemoteCamera: true,
@@ -273,6 +292,65 @@ function createInitialStore(): StoreData {
       },
       actionLogs: [],
       allowedBasePaths: [],
+    },
+    jarvis: {
+      autonomy: {
+        enabled: true,
+        proactivityLevel: 'jarvis_full',
+        liveVoiceUpdates: true,
+        proactiveCheckInMinutes: 3,
+        systemMonitorEnabled: true,
+        autoExecuteTasks: true,
+        announceForegroundAppChanges: true,
+      },
+      missions: [],
+      routines: [
+        {
+          id: 'routine-system-guardian',
+          name: 'PC Resource & System Guardian',
+          description: 'Monitors CPU, RAM, and active software; alerts if memory runs critically high.',
+          prompt:
+            'Inspect current PC environment, open windows, and high resource usage; summarize status and offer or create helpful cleanup actions.',
+          triggerType: 'interval',
+          intervalMinutes: 15,
+          enabled: true,
+          createdAt: now,
+        },
+        {
+          id: 'routine-task-autopilot',
+          name: 'Autonomous Task & Priority Pilot',
+          description: 'Reviews open high-priority tasks and prepares actionable progress or reminders without waiting.',
+          prompt:
+            'Review open workspace tasks, identify the most urgent item, prepare concrete next steps or execute safe prep work, and brief the user concisely.',
+          triggerType: 'interval',
+          intervalMinutes: 20,
+          enabled: true,
+          createdAt: now,
+        },
+        {
+          id: 'routine-morning-brief',
+          name: 'Dhaka Morning Executive Briefing',
+          description: 'Delivers weather, time, and top priorities automatically at 08:30 Dhaka time.',
+          prompt:
+            'Deliver a crisp morning briefing covering Dhaka weather, pending high-priority tasks, and readiness status.',
+          triggerType: 'daily_time',
+          dailyTime: '08:30',
+          enabled: true,
+          createdAt: now,
+        },
+        {
+          id: 'routine-night-care',
+          name: 'Late Night Wellness & Wrap-Up',
+          description: 'Proactively checks on you at 23:30 Dhaka time if still working late.',
+          prompt:
+            'Check open tasks and kindly remind the user to wrap up late-night work, save progress, and get rest.',
+          triggerType: 'daily_time',
+          dailyTime: '23:30',
+          enabled: true,
+          createdAt: now,
+        },
+      ],
+      events: [],
     },
   };
 }
@@ -358,6 +436,29 @@ function mergeWithDefaults(parsed: Partial<StoreData>): StoreData {
       allowedBasePaths: Array.isArray(parsed.pcControl?.allowedBasePaths)
         ? parsed.pcControl.allowedBasePaths
         : [],
+    },
+    jarvis: {
+      autonomy: {
+        ...base.jarvis.autonomy,
+        ...(parsed.jarvis?.autonomy ?? {}),
+      },
+      missions: Array.isArray(parsed.jarvis?.missions)
+        ? parsed.jarvis.missions.map((m) =>
+            m.status === 'running' || m.status === 'queued'
+              ? {
+                  ...m,
+                  status: 'failed' as const,
+                  error: 'Interrupted by server restart',
+                  currentStepLabel: 'Interrupted on restart',
+                }
+              : m,
+          )
+        : [],
+      routines:
+        Array.isArray(parsed.jarvis?.routines) && parsed.jarvis.routines.length > 0
+          ? parsed.jarvis.routines
+          : base.jarvis.routines,
+      events: Array.isArray(parsed.jarvis?.events) ? parsed.jarvis.events.slice(0, 60) : [],
     },
   };
 }

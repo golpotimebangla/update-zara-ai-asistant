@@ -49,7 +49,9 @@ import {
   createPairingCode,
   isEnvRemoteSecretConfigured,
   isRemotePasscodeConfigured,
+  listPairedDevices,
   requireRemoteAuth,
+  revokePairedDevice,
   signRemoteToken,
   verifyPasscode,
 } from '../services/remoteAuth.js';
@@ -57,8 +59,25 @@ import {
   broadcastCallUpdated,
   broadcastIncomingCall,
   broadcastRemoteEvent,
+  disconnectDeviceById,
   getConnectedDevices,
 } from '../services/remoteHub.js';
+import {
+  consumeRelayPairingCode,
+  getPublicRelayStatus,
+  getRelayServerRoomSummary,
+  notifyRelayDeviceRevoked,
+  requestFreshRelayPairingCode,
+  startHostRelayClient,
+  stopHostRelayClient,
+} from '../services/publicRelay.js';
+import {
+  getLanUrls,
+  getPublicTunnelStatus,
+  isLoopbackUrl,
+  startPublicTunnel,
+  stopPublicTunnel,
+} from '../services/publicTunnel.js';
 import {
   resolveFemaleTtsVoice,
   synthesizeFemaleSpeech,
@@ -76,10 +95,25 @@ import {
 } from '../services/whatsappBridge.js';
 import {
   buildZaraSystemInstruction,
+  describeToolStart,
   detectRequestedReplyMode,
   executeZaraToolAsync,
   executeZaraTurnWithTools,
 } from '../services/zaraExecutor.js';
+import {
+  broadcastLiveToolActivity,
+  cancelJarvisMission,
+  createJarvisRoutine,
+  deleteJarvisRoutine,
+  getJarvisStateSnapshot,
+  recordUserActivity,
+  runJarvisRoutineNow,
+  startJarvisMission,
+  subscribeJarvisStream,
+  triggerProactiveCheckNow,
+  updateJarvisAutonomyConfig,
+  updateJarvisRoutine,
+} from '../services/jarvisEngine.js';
 import { applyUiDesignUpdate, runSelfDesignTests } from '../services/zaraSelfUpdater.js';
 import { executeAndroidDeviceAction } from '../services/androidDeviceBridge.js';
 import {
@@ -163,6 +197,7 @@ import type {
   BrainProviderId,
   ChatMessage,
   GroundingSource,
+  JarvisProactivityLevel,
   LanguageMode,
   MemoryCategory,
   RemoteAccessStatus,
@@ -176,10 +211,68 @@ import type {
 
 export const apiRouter = Router();
 
-export function getPublicRemoteStatus(): RemoteAccessStatus {
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  if (h === '127.0.0.1' || h === 'localhost' || h === '0.0.0.0' || h === '::1' || h === '[::1]') {
+    return true;
+  }
+  if (/^10\./.test(h) || /^192\.168\./.test(h)) return true;
+  const m = /^172\.(\d+)\./.exec(h);
+  if (m) {
+    const second = Number(m[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+export function resolvePublicUrlForRequest(req?: Request): string | undefined {
+  const tunnel = getPublicTunnelStatus();
+  if (tunnel.status === 'running' && tunnel.publicUrl) {
+    return tunnel.publicUrl;
+  }
+  const relay = getPublicRelayStatus();
+  if (relay.mode === 'host_connected' && relay.connected && relay.relayServerUrl) {
+    return relay.relayServerUrl;
+  }
+  const appUrl = process.env.APP_URL?.trim();
+  if (appUrl && !isLoopbackUrl(appUrl)) {
+    try {
+      const parsed = new URL(appUrl);
+      if (!isPrivateOrLocalHostname(parsed.hostname)) {
+        return parsed.origin;
+      }
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
+  if (req) {
+    const rawHost = String(req.header('x-forwarded-host') || req.header('host') || '')
+      .split(',')[0]
+      .trim();
+    if (rawHost) {
+      const hostOnly = rawHost.split(':')[0].trim();
+      if (hostOnly && !isPrivateOrLocalHostname(hostOnly)) {
+        const proto = req.secure || req.header('x-forwarded-proto') === 'https' ? 'https' : 'http';
+        return `${proto}://${rawHost}`;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function getPublicRemoteStatus(req?: Request): RemoteAccessStatus {
   const db = getStore();
   const envSecretActive = isEnvRemoteSecretConfigured();
   const passcodeConfigured = isRemotePasscodeConfigured();
+  const tunnel = {
+    ...getPublicTunnelStatus(),
+    autoStart: Boolean(db.remoteAccess.autoStartPublicTunnel),
+  };
+  const relay = {
+    ...getPublicRelayStatus(),
+    relayServerUrl: getPublicRelayStatus().relayServerUrl || db.remoteAccess.publicRelayUrl || '',
+  };
+  const port = Number(process.env.PORT) || 3000;
   return {
     passcodeConfigured,
     envSecretActive,
@@ -189,6 +282,11 @@ export function getPublicRemoteStatus(): RemoteAccessStatus {
     autoCallOnAlerts: db.remoteAccess.autoCallOnAlerts,
     allowCallTaskExecution: db.remoteAccess.allowCallTaskExecution,
     connectedDevicesCount: getConnectedDevices().length,
+    publicUrl: resolvePublicUrlForRequest(req),
+    lanUrls: getLanUrls(port),
+    tunnel,
+    relay,
+    pairedDevices: listPairedDevices(),
     devicePermissions: db.remoteAccess.devicePermissions,
     latestTelemetry: db.latestAndroidTelemetry,
   };
@@ -240,10 +338,11 @@ function extractJsonObject<T = Record<string, unknown>>(raw: string): T {
 }
 
 // Bootstrap
-apiRouter.get('/bootstrap', (_req, res) => {
+apiRouter.get('/bootstrap', (req, res) => {
   const db = getStore();
   const activeThreadId = db.threads[0]?.id ?? '';
   const messages = db.messages.filter((m) => m.threadId === activeThreadId);
+  const jarvis = getJarvisStateSnapshot();
   res.json({
     geminiConfigured: isGeminiConfigured(),
     brains: getBrainProvidersInfo(),
@@ -258,7 +357,7 @@ apiRouter.get('/bootstrap', (_req, res) => {
       dataBase64: undefined, // Keep bootstrap payload lightweight
     })),
     settings: db.settings,
-    remoteStatus: getPublicRemoteStatus(),
+    remoteStatus: getPublicRemoteStatus(req),
     connectedDevices: getConnectedDevices(),
     callLogs: db.callLogs.slice(0, 20),
     deviceActionLogs: db.deviceActionLogs.slice(0, 25),
@@ -267,6 +366,11 @@ apiRouter.get('/bootstrap', (_req, res) => {
     socialAccounts: db.socialAccounts,
     socialPosts: db.socialPosts,
     conferences: db.conferences,
+    jarvisAutonomy: jarvis.autonomy,
+    jarvisMissions: jarvis.missions,
+    jarvisRoutines: jarvis.routines,
+    jarvisEvents: jarvis.events,
+    jarvisTelemetry: jarvis.telemetry,
   });
 });
 
@@ -533,6 +637,8 @@ apiRouter.post('/chat/stream', async (req: Request, res: Response) => {
     return;
   }
 
+  recordUserActivity();
+
   const db = getStore();
   let thread = db.threads.find((t) => t.id === threadId);
   if (!thread) {
@@ -726,14 +832,43 @@ apiRouter.post('/chat/stream', async (req: Request, res: Response) => {
             openAIMessages,
             getOpenAIToolDefinitions(getToolkitDeclarations(resolvedAgent.toolkits)),
             async (fnName, fnArgs) => {
+              const startDetail = describeToolStart(fnName, fnArgs);
+              sendEvent('tool_start', { name: fnName, detail: startDetail });
+              broadcastLiveToolActivity({
+                phase: 'start',
+                name: fnName,
+                stage: `Tool · ${fnName}`,
+                detail: startDetail,
+                source: 'web',
+              });
               const executed = await executeZaraToolAsync(fnName, fnArgs, {
                 requestedBy: `Web Chat (${candidateBrain})`,
                 channelType: 'web',
                 requestApproval: makeApprovalRequester((p) => sendEvent('approval', p)),
                 toolkits: resolvedAgent.toolkits,
+                onProgress: (ev) => {
+                  sendEvent('tool_progress', { name: fnName, ...ev });
+                  broadcastLiveToolActivity({
+                    phase: 'progress',
+                    name: fnName,
+                    stage: ev.stage,
+                    detail: ev.detail,
+                    progressPct: ev.progressPct,
+                    speakHint: ev.speakHint,
+                    source: 'web',
+                  });
+                },
               });
               toolLogs.push(executed.log);
               sendEvent('tool', { actions: [executed.log] });
+              broadcastLiveToolActivity({
+                phase: 'done',
+                name: fnName,
+                stage: `Tool · ${fnName}`,
+                detail: executed.log.summary,
+                progressPct: 100,
+                source: 'web',
+              });
               return executed.result;
             },
           );
@@ -948,18 +1083,47 @@ apiRouter.post('/chat/stream', async (req: Request, res: Response) => {
                 break;
               }
 
-              const roundLogs: ToolActionLog[] = [];
               const fnResponseParts: Part[] = [];
               for (const fc of turn.pendingCalls) {
                 if (!fc.name) continue;
-                const { result, log } = await executeZaraToolAsync(fc.name, fc.args ?? {}, {
+                const fnArgs = fc.args ?? {};
+                const startDetail = describeToolStart(fc.name, fnArgs);
+                sendEvent('tool_start', { name: fc.name, detail: startDetail });
+                broadcastLiveToolActivity({
+                  phase: 'start',
+                  name: fc.name,
+                  stage: `Tool · ${fc.name}`,
+                  detail: startDetail,
+                  source: 'web',
+                });
+                const { result, log } = await executeZaraToolAsync(fc.name, fnArgs, {
                   requestedBy: 'Web Chat (Gemini)',
                   channelType: 'web',
                   requestApproval: makeApprovalRequester((p) => sendEvent('approval', p)),
                   toolkits: resolvedAgent.toolkits,
+                  onProgress: (ev) => {
+                    sendEvent('tool_progress', { name: fc.name, ...ev });
+                    broadcastLiveToolActivity({
+                      phase: 'progress',
+                      name: fc.name!,
+                      stage: ev.stage,
+                      detail: ev.detail,
+                      progressPct: ev.progressPct,
+                      speakHint: ev.speakHint,
+                      source: 'web',
+                    });
+                  },
                 });
                 toolLogs.push(log);
-                roundLogs.push(log);
+                sendEvent('tool', { actions: [log] });
+                broadcastLiveToolActivity({
+                  phase: 'done',
+                  name: fc.name,
+                  stage: `Tool · ${fc.name}`,
+                  detail: log.summary,
+                  progressPct: 100,
+                  source: 'web',
+                });
                 fnResponseParts.push({
                   functionResponse: {
                     id: fc.id,
@@ -967,10 +1131,6 @@ apiRouter.post('/chat/stream', async (req: Request, res: Response) => {
                     response: result,
                   },
                 });
-              }
-
-              if (roundLogs.length > 0) {
-                sendEvent('tool', { actions: roundLogs });
               }
 
               workingContents = [
@@ -1135,6 +1295,7 @@ apiRouter.post('/chat/stream', async (req: Request, res: Response) => {
 // Voice Transcription (STT) with Multi-Provider + Multi-Key Failover
 apiRouter.post('/voice/transcribe', async (req, res) => {
   try {
+    recordUserActivity();
     const { audioBase64, mimeType, languageMode } = req.body as {
       audioBase64?: string;
       mimeType?: string;
@@ -2477,11 +2638,18 @@ apiRouter.post('/approvals/:id', (req, res) => {
 
 apiRouter.get('/remote/status', (req, res) => {
   const db = getStore();
-  const status = getPublicRemoteStatus();
+  const status = getPublicRemoteStatus(req);
   if (!isLocalRequest(req) && !hasValidToken(req)) {
     // Not unlocked: only what the unlock screen needs, no logs, phone number or telemetry.
     res.json({
-      remoteStatus: { ...status, defaultPhoneNumber: '', connectedDevicesCount: 0, latestTelemetry: undefined },
+      remoteStatus: {
+        ...status,
+        defaultPhoneNumber: '',
+        connectedDevicesCount: 0,
+        pairedDevices: undefined,
+        lanUrls: undefined,
+        latestTelemetry: undefined,
+      },
       callLogs: [],
       deviceActionLogs: [],
     });
@@ -2505,7 +2673,7 @@ apiRouter.post('/remote/claim', (req, res) => {
   res.json({
     token,
     role: 'host',
-    remoteStatus: getPublicRemoteStatus(),
+    remoteStatus: getPublicRemoteStatus(req),
   });
 });
 
@@ -2513,17 +2681,22 @@ apiRouter.post('/remote/auth', (req, res) => {
   const pairingCode = String(req.body?.pairingCode || '').trim();
   const passcode = String(req.body?.passcode || '').trim();
   const requestedRole = req.body?.role === 'android' ? 'android' : 'host';
+  const deviceName = String(req.body?.deviceName || 'Android Phone').slice(0, 60);
 
   if (pairingCode) {
-    if (!consumePairingCode(pairingCode)) {
+    const channel = isLocalRequest(req) ? 'direct' : 'public_tunnel';
+    const consumed = consumePairingCode(pairingCode, deviceName, channel);
+    if (!consumed.ok) {
       res.status(401).json({ error: 'Invalid or expired 6-digit pairing code.' });
       return;
     }
-    const token = signRemoteToken('android', 'android-paired');
+    const token = signRemoteToken('android', consumed.device.id, consumed.device.deviceName);
+    broadcastRemoteEvent('remote:status', { remoteStatus: getPublicRemoteStatus(req) });
     res.json({
       token,
       role: 'android',
-      remoteStatus: getPublicRemoteStatus(),
+      device: consumed.device,
+      remoteStatus: getPublicRemoteStatus(req),
     });
     return;
   }
@@ -2538,18 +2711,139 @@ apiRouter.post('/remote/auth', (req, res) => {
     return;
   }
 
-  const token = signRemoteToken(requestedRole, `${requestedRole}-session`);
+  const token = signRemoteToken(requestedRole, `${requestedRole}-session`, deviceName);
   res.json({
     token,
     role: requestedRole,
-    remoteStatus: getPublicRemoteStatus(),
+    remoteStatus: getPublicRemoteStatus(req),
   });
 });
 
-apiRouter.post('/remote/pairing-code', requireRemoteAuth, (req, res) => {
+apiRouter.post('/remote/pairing-code', requireRemoteAuth, async (req, res) => {
   const label = String(req.body?.label || 'Android Companion').slice(0, 40);
+  const tunnel = getPublicTunnelStatus();
+  const relay = getPublicRelayStatus();
+  const publicOrigin = resolvePublicUrlForRequest(req);
+
+  // Prefer Public Cloud Relay code when relay is connected and no public HTTPS tunnel/origin is running
+  if (relay.mode === 'host_connected' && relay.connected && relay.relayServerUrl && (!tunnel.publicUrl || tunnel.status !== 'running')) {
+    const relayPair = await requestFreshRelayPairingCode();
+    if (relayPair) {
+      const pairingUrl = `${relay.relayServerUrl}/?remote=1&relayRoom=${encodeURIComponent(relayPair.roomId)}&pair=${relayPair.code}`;
+      res.json({
+        code: relayPair.code,
+        label,
+        expiresAt: relayPair.expiresAt,
+        channel: 'cloud_relay',
+        relayRoomId: relayPair.roomId,
+        pairingUrl,
+        isPublicUrl: true,
+        remoteStatus: getPublicRemoteStatus(req),
+      });
+      return;
+    }
+  }
+
   const entry = createPairingCode(label);
-  res.json(entry);
+  const baseUrl = publicOrigin || getLanUrls(Number(process.env.PORT) || 3000)[0] || '';
+  const pairingUrl = baseUrl ? `${baseUrl}/?remote=1&pair=${entry.code}` : '';
+  res.json({
+    ...entry,
+    channel: tunnel.status === 'running' ? 'public_tunnel' : publicOrigin ? 'public_server' : 'local_only',
+    pairingUrl,
+    isPublicUrl: Boolean(publicOrigin),
+    remoteStatus: getPublicRemoteStatus(req),
+  });
+});
+
+apiRouter.post('/remote/tunnel/start', requireRemoteAuth, async (req, res) => {
+  const db = getStore();
+  db.remoteAccess.autoStartPublicTunnel = true;
+  saveStore();
+  const port = Number(process.env.PORT) || 3000;
+  const tunnel = await startPublicTunnel(port);
+  const remoteStatus = getPublicRemoteStatus(req);
+  broadcastRemoteEvent('remote:status', { remoteStatus });
+  res.status(tunnel.status === 'error' ? 500 : 200).json({
+    tunnel,
+    remoteStatus,
+    error: tunnel.error,
+  });
+});
+
+apiRouter.post('/remote/tunnel/stop', requireRemoteAuth, (req, res) => {
+  const db = getStore();
+  db.remoteAccess.autoStartPublicTunnel = false;
+  saveStore();
+  const tunnel = stopPublicTunnel();
+  const remoteStatus = getPublicRemoteStatus(req);
+  broadcastRemoteEvent('remote:status', { remoteStatus });
+  res.json({ tunnel, remoteStatus });
+});
+
+apiRouter.post('/remote/relay/connect', requireRemoteAuth, async (req, res) => {
+  const serverUrl = String(req.body?.serverUrl || '').trim();
+  const relay = startHostRelayClient(serverUrl);
+  // Wait briefly for initial handshake if starting cleanly
+  if (relay.mode === 'host_connected') {
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+  const remoteStatus = getPublicRemoteStatus(req);
+  broadcastRemoteEvent('remote:status', { remoteStatus });
+  res.status(relay.mode === 'off' ? 400 : 200).json({
+    relay: remoteStatus.relay,
+    remoteStatus,
+    error: remoteStatus.relay?.error,
+  });
+});
+
+apiRouter.post('/remote/relay/disconnect', requireRemoteAuth, (req, res) => {
+  const clearSavedUrl = req.body?.clearSavedUrl === true;
+  const relay = stopHostRelayClient(clearSavedUrl);
+  const remoteStatus = getPublicRemoteStatus(req);
+  broadcastRemoteEvent('remote:status', { remoteStatus });
+  res.json({ relay, remoteStatus });
+});
+
+apiRouter.delete('/remote/devices/:id', requireRemoteAuth, (req, res) => {
+  const id = String(req.params.id || '').trim();
+  if (!id) {
+    res.status(400).json({ error: 'Device ID is required.' });
+    return;
+  }
+  const ok = revokePairedDevice(id);
+  disconnectDeviceById(id);
+  notifyRelayDeviceRevoked(id);
+  const remoteStatus = getPublicRemoteStatus(req);
+  broadcastRemoteEvent('remote:status', { remoteStatus });
+  res.status(ok ? 200 : 404).json({ ok, remoteStatus });
+});
+
+// Public Relay Pairing Endpoints (run on Public ZARA Relay Server)
+apiRouter.get('/relay/status', (req, res) => {
+  const roomId = typeof req.query.roomId === 'string' ? req.query.roomId.trim() : undefined;
+  res.json(getRelayServerRoomSummary(roomId));
+});
+
+apiRouter.post('/relay/pair', (req, res) => {
+  const pairingCode = String(req.body?.pairingCode || '').trim();
+  const deviceName = String(req.body?.deviceName || 'Android Phone').slice(0, 60);
+  if (!pairingCode) {
+    res.status(400).json({ error: '6-digit relay pairing code is required.' });
+    return;
+  }
+  const outcome = consumeRelayPairingCode(pairingCode, deviceName);
+  if (!outcome.ok) {
+    res.status(401).json({ error: outcome.error });
+    return;
+  }
+  res.json({
+    token: outcome.token,
+    role: 'android',
+    relayRoomId: outcome.roomId,
+    deviceId: outcome.deviceId,
+    hostName: outcome.hostName,
+  });
 });
 
 apiRouter.patch('/remote/config', requireRemoteAuth, (req, res) => {
@@ -3136,3 +3430,143 @@ apiRouter.post('/companion/observe', async (req: Request, res: Response) => {
     res.status(isQuotaOrRateLimitError(err) ? 429 : 500).json({ error: msg });
   }
 });
+
+// ==============================================================================
+// Jarvis Autonomous Engine (Live Event Stream, Missions, Routines & Telemetry)
+// ==============================================================================
+apiRouter.get('/jarvis/state', (_req: Request, res: Response) => {
+  res.json(getJarvisStateSnapshot());
+});
+
+apiRouter.get('/jarvis/stream', (_req: Request, res: Response) => {
+  subscribeJarvisStream(res);
+});
+
+apiRouter.patch('/jarvis/autonomy', (req: Request, res: Response) => {
+  recordUserActivity();
+  const body = (req.body || {}) as Record<string, unknown>;
+  const autonomy = updateJarvisAutonomyConfig({
+    enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+    proactivityLevel:
+      typeof body.proactivityLevel === 'string'
+        ? (body.proactivityLevel as JarvisProactivityLevel)
+        : undefined,
+    liveVoiceUpdates:
+      typeof body.liveVoiceUpdates === 'boolean' ? body.liveVoiceUpdates : undefined,
+    proactiveCheckInMinutes:
+      typeof body.proactiveCheckInMinutes === 'number'
+        ? body.proactiveCheckInMinutes
+        : undefined,
+    systemMonitorEnabled:
+      typeof body.systemMonitorEnabled === 'boolean' ? body.systemMonitorEnabled : undefined,
+    autoExecuteTasks:
+      typeof body.autoExecuteTasks === 'boolean' ? body.autoExecuteTasks : undefined,
+    announceForegroundAppChanges:
+      typeof body.announceForegroundAppChanges === 'boolean'
+        ? body.announceForegroundAppChanges
+        : undefined,
+  });
+  res.json({ autonomy });
+});
+
+apiRouter.post('/jarvis/pulse', async (_req: Request, res: Response) => {
+  recordUserActivity();
+  try {
+    const event = await triggerProactiveCheckNow(true);
+    res.json({ ok: true, event, ...getJarvisStateSnapshot() });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Proactive check failed.' });
+  }
+});
+
+apiRouter.post('/jarvis/missions', (req: Request, res: Response) => {
+  recordUserActivity();
+  const body = (req.body || {}) as { title?: string; goal?: string; threadId?: string };
+  if (!body.goal || !body.goal.trim()) {
+    res.status(400).json({ error: 'Mission goal is required.' });
+    return;
+  }
+  const mission = startJarvisMission({
+    title: body.title,
+    goal: body.goal.trim(),
+    source: 'user',
+    threadId: body.threadId,
+  });
+  res.status(201).json({ mission, ...getJarvisStateSnapshot() });
+});
+
+apiRouter.delete('/jarvis/missions/:id', (req: Request, res: Response) => {
+  recordUserActivity();
+  const mission = cancelJarvisMission(String(req.params.id));
+  if (!mission) {
+    res.status(404).json({ error: 'Mission not found.' });
+    return;
+  }
+  res.json({ mission, ...getJarvisStateSnapshot() });
+});
+
+apiRouter.post('/jarvis/routines', (req: Request, res: Response) => {
+  recordUserActivity();
+  const body = (req.body || {}) as {
+    name?: string;
+    description?: string;
+    prompt?: string;
+    triggerType?: 'interval' | 'daily_time' | 'event';
+    intervalMinutes?: number;
+    dailyTime?: string;
+    enabled?: boolean;
+  };
+  if (!body.prompt || !body.prompt.trim()) {
+    res.status(400).json({ error: 'Routine prompt is required.' });
+    return;
+  }
+  const routine = createJarvisRoutine({
+    name: body.name || 'Autonomous Routine',
+    description: body.description,
+    prompt: body.prompt.trim(),
+    triggerType: body.triggerType || 'interval',
+    intervalMinutes: body.intervalMinutes,
+    dailyTime: body.dailyTime,
+    enabled: body.enabled,
+  });
+  res.status(201).json({ routine, ...getJarvisStateSnapshot() });
+});
+
+apiRouter.patch('/jarvis/routines/:id', (req: Request, res: Response) => {
+  recordUserActivity();
+  const body = (req.body || {}) as Record<string, unknown>;
+  const routine = updateJarvisRoutine(String(req.params.id), {
+    enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+    name: typeof body.name === 'string' ? body.name : undefined,
+    description: typeof body.description === 'string' ? body.description : undefined,
+    prompt: typeof body.prompt === 'string' ? body.prompt : undefined,
+    intervalMinutes: typeof body.intervalMinutes === 'number' ? body.intervalMinutes : undefined,
+    dailyTime: typeof body.dailyTime === 'string' ? body.dailyTime : undefined,
+  });
+  if (!routine) {
+    res.status(404).json({ error: 'Routine not found.' });
+    return;
+  }
+  res.json({ routine, ...getJarvisStateSnapshot() });
+});
+
+apiRouter.delete('/jarvis/routines/:id', (req: Request, res: Response) => {
+  recordUserActivity();
+  const ok = deleteJarvisRoutine(String(req.params.id));
+  if (!ok) {
+    res.status(404).json({ error: 'Routine not found.' });
+    return;
+  }
+  res.json({ ok: true, ...getJarvisStateSnapshot() });
+});
+
+apiRouter.post('/jarvis/routines/:id/run', (req: Request, res: Response) => {
+  recordUserActivity();
+  const mission = runJarvisRoutineNow(String(req.params.id));
+  if (!mission) {
+    res.status(404).json({ error: 'Routine not found.' });
+    return;
+  }
+  res.json({ mission, ...getJarvisStateSnapshot() });
+});
+

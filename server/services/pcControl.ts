@@ -1460,11 +1460,59 @@ export async function performGuiSteps(
   return { ok: true, stepsExecuted: bounded.length, details };
 }
 
+export async function getActiveForegroundWindowInfo(): Promise<{
+  processName?: string;
+  windowTitle?: string;
+}> {
+  if (!IS_WINDOWS) return {};
+  try {
+    const { stdout } = await execPowerShellEncoded(
+      `
+        Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public class ZaraFg {
+            [DllImport("user32.dll")]
+            public static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll")]
+            public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+            [DllImport("user32.dll")]
+            public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+          }
+"@
+        $hwnd = [ZaraFg]::GetForegroundWindow()
+        if ($hwnd -eq [IntPtr]::Zero) { '{}' ; return }
+        $sb = New-Object System.Text.StringBuilder 512
+        [void][ZaraFg]::GetWindowText($hwnd, $sb, 512)
+        [uint32]$fgPid = 0
+        [void][ZaraFg]::GetWindowThreadProcessId($hwnd, [ref]$fgPid)
+        $procName = ''
+        if ($fgPid -gt 0) {
+          $p = Get-Process -Id $fgPid -ErrorAction SilentlyContinue
+          if ($p) { $procName = $p.ProcessName }
+        }
+        @{ processName = $procName; windowTitle = $sb.ToString() } | ConvertTo-Json -Compress
+      `,
+      {},
+      4500,
+    );
+    const parsed = JSON.parse(stdout || '{}') as { processName?: string; windowTitle?: string };
+    return {
+      processName: parsed.processName?.trim() || undefined,
+      windowTitle: parsed.windowTitle?.trim() || undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
 export async function automateSoftwareWithVision(opts: {
   goal: string;
   targetApp?: string;
   maxSteps?: number;
   requestedBy?: string;
+  onProgress?: (update: { stage: string; detail: string; progressPct?: number; speakHint?: string }) => void;
 }): Promise<{
   ok: boolean;
   summary: string;
@@ -1482,6 +1530,11 @@ export async function automateSoftwareWithVision(opts: {
 
   const actionsTaken: string[] = [];
   if (opts.targetApp?.trim()) {
+    opts.onProgress?.({
+      stage: 'Focus / Launch App',
+      detail: `${opts.targetApp.trim()} সামনে আনা হচ্ছে...`,
+      progressPct: 10,
+    });
     try {
       await focusWindow(opts.targetApp.trim(), opts.requestedBy);
       actionsTaken.push(`Focused ${opts.targetApp.trim()}`);
@@ -1498,6 +1551,12 @@ export async function automateSoftwareWithVision(opts: {
   let finalSummary = '';
 
   for (let round = 1; round <= maxRounds; round++) {
+    const pctBase = Math.round(((round - 1) / maxRounds) * 80) + 12;
+    opts.onProgress?.({
+      stage: `Vision Round ${round}/${maxRounds}`,
+      detail: `স্ক্রিন পর্যবেক্ষণ করছি (ধাপ ${round}/${maxRounds})...`,
+      progressPct: pctBase,
+    });
     const snap = await captureScreenPng();
     latestScreenshotDataUrl = snap.dataUrl;
     const windows = await listRunningWindows().catch(() => []);
@@ -1568,6 +1627,11 @@ export async function automateSoftwareWithVision(opts: {
     if (plan.summary) finalSummary = plan.summary;
 
     if (plan.status === 'done') {
+      opts.onProgress?.({
+        stage: `Vision Done`,
+        detail: finalSummary || 'সফটওয়্যারের কাজটি সম্পন্ন হয়েছে।',
+        progressPct: 100,
+      });
       return {
         ok: true,
         summary: finalSummary || 'Software task completed.',
@@ -1587,6 +1651,12 @@ export async function automateSoftwareWithVision(opts: {
       };
     }
 
+    opts.onProgress?.({
+      stage: `Executing Step ${round}/${maxRounds}`,
+      detail: plan.summary || `${plan.steps.length}টি GUI ধাপ চালাচ্ছি...`,
+      progressPct: Math.min(95, pctBase + 10),
+      speakHint: round === 1 && plan.summary ? plan.summary : undefined,
+    });
     const stepOut = await performGuiSteps(plan.steps, opts.requestedBy);
     actionsTaken.push(...stepOut.details);
     await new Promise((r) => setTimeout(r, 700));

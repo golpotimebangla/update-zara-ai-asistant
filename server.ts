@@ -9,10 +9,30 @@ import { fileURLToPath } from 'url';
 import { apiRouter, getPublicRemoteStatus } from './server/routes/api.js';
 import {
   attachRemoteWebSocketServer,
+  broadcastRemoteEvent,
   setRemoteCommandHandler,
 } from './server/services/remoteHub.js';
+import {
+  attachPublicRelayWebSocketServer,
+  setPublicRelayListener,
+  setRelayHostCommandHandler,
+  startHostRelayClient,
+  stopHostRelayClient,
+} from './server/services/publicRelay.js';
+import {
+  isLoopbackUrl,
+  setPublicTunnelListener,
+  startPublicTunnel,
+  stopPublicTunnel,
+} from './server/services/publicTunnel.js';
 import { attachRealtimeVoiceWebSocketServer } from './server/services/realtimeVoiceHub.js';
 import { executeZaraTurnWithTools } from './server/services/zaraExecutor.js';
+import {
+  broadcastLiveToolActivity,
+  recordUserActivity,
+  startJarvisAutonomousEngine,
+  stopJarvisAutonomousEngine,
+} from './server/services/jarvisEngine.js';
 import { getStore } from './server/store.js';
 import { apiGuard, isLocalRequest } from './server/security.js';
 import { brainKeysRouter } from './server/routes/brainKeys.js';
@@ -148,8 +168,19 @@ async function startServer() {
     });
   }
 
-  // Wire WebSocket remote voice/command bridge to ZARA multi-brain tool executor
-  setRemoteCommandHandler(async ({ deviceName, text, callId, threadId }) => {
+  // Wire WebSocket & Public Cloud Relay command bridge to ZARA multi-brain tool executor
+  const handleRemoteCommand = async ({
+    deviceName,
+    text,
+    callId,
+    threadId,
+  }: {
+    deviceName: string;
+    text: string;
+    callId?: string;
+    threadId?: string;
+  }) => {
+    recordUserActivity();
     const db = getStore();
     if (callId && !db.remoteAccess.allowCallTaskExecution) {
       return {
@@ -167,6 +198,36 @@ async function startServer() {
       channelNote: callId
         ? `Live Android Call (${deviceName})`
         : `Android Remote Companion (${deviceName})`,
+      onToolStart: (name, detail) => {
+        broadcastLiveToolActivity({
+          phase: 'start',
+          name,
+          stage: `Remote · ${name}`,
+          detail,
+          source: 'remote',
+        });
+      },
+      onToolProgress: (name, ev) => {
+        broadcastLiveToolActivity({
+          phase: 'progress',
+          name,
+          stage: ev.stage,
+          detail: ev.detail,
+          progressPct: ev.progressPct,
+          speakHint: ev.speakHint,
+          source: 'remote',
+        });
+      },
+      onToolDone: (log) => {
+        broadcastLiveToolActivity({
+          phase: 'done',
+          name: log.name,
+          stage: `Remote · ${log.name}`,
+          detail: log.summary,
+          progressPct: 100,
+          source: 'remote',
+        });
+      },
     });
 
     return {
@@ -182,9 +243,20 @@ async function startServer() {
       remoteStatus: getPublicRemoteStatus(),
       selfUpdates: result.selfUpdates,
     };
+  };
+
+  setRemoteCommandHandler(handleRemoteCommand);
+  setRelayHostCommandHandler(handleRemoteCommand);
+
+  setPublicTunnelListener(() => {
+    broadcastRemoteEvent('remote:status', { remoteStatus: getPublicRemoteStatus() });
+  });
+  setPublicRelayListener(() => {
+    broadcastRemoteEvent('remote:status', { remoteStatus: getPublicRemoteStatus() });
   });
 
   attachRemoteWebSocketServer(httpServer);
+  attachPublicRelayWebSocketServer(httpServer);
   attachRealtimeVoiceWebSocketServer(httpServer);
 
   httpServer.listen(PORT, HOST, () => {
@@ -192,7 +264,25 @@ async function startServer() {
     if (HOST !== '127.0.0.1' && HOST !== 'localhost' && !process.env.REMOTE_ACCESS_SECRET?.trim()) {
       console.warn('WARNING: ZARA is reachable from the network. Set REMOTE_ACCESS_SECRET so remote clients can unlock it.');
     }
+    startJarvisAutonomousEngine();
+
+    const db = getStore();
+    if (db.remoteAccess.publicRelayUrl) {
+      startHostRelayClient(db.remoteAccess.publicRelayUrl);
+    }
+    if (db.remoteAccess.autoStartPublicTunnel && isLoopbackUrl(process.env.APP_URL)) {
+      void startPublicTunnel(PORT);
+    }
   });
+
+  const shutdown = () => {
+    stopJarvisAutonomousEngine();
+    stopPublicTunnel();
+    stopHostRelayClient(false);
+    process.exit(0);
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 }
 
 startServer().catch((err) => {

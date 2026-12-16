@@ -59,6 +59,11 @@ import type {
   ChatMessage,
   ChatThread,
   ConferenceSession,
+  JarvisAutonomyConfig,
+  JarvisLiveEvent,
+  JarvisMission,
+  JarvisRoutine,
+  JarvisSystemTelemetry,
   MemoryCategory,
   MemoryItem,
   NavTab,
@@ -77,6 +82,27 @@ import type {
   YtProject,
   ZaraSettings,
 } from './types';
+
+export interface LiveToolActivityItem {
+  phase: 'start' | 'progress' | 'done';
+  name: string;
+  stage: string;
+  detail: string;
+  progressPct?: number;
+  speakHint?: string;
+  source?: string;
+  timestamp?: string;
+}
+
+const DEFAULT_JARVIS_AUTONOMY: JarvisAutonomyConfig = {
+  enabled: true,
+  proactivityLevel: 'jarvis_full',
+  liveVoiceUpdates: true,
+  proactiveCheckInMinutes: 3,
+  systemMonitorEnabled: true,
+  autoExecuteTasks: true,
+  announceForegroundAppChanges: true,
+};
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'home', label: 'Dashboard', icon: LayoutDashboard },
@@ -182,8 +208,19 @@ export default function App() {
   const [callLogs, setCallLogs] = useState<WhatsAppCallRecord[]>([]);
   const [deviceActionLogs, setDeviceActionLogs] = useState<AndroidDeviceActionRecord[]>([]);
   const [selfUpdates, setSelfUpdates] = useState<SelfUpdateRecord[]>([]);
+  const [jarvisAutonomy, setJarvisAutonomy] = useState<JarvisAutonomyConfig>(DEFAULT_JARVIS_AUTONOMY);
+  const [jarvisMissions, setJarvisMissions] = useState<JarvisMission[]>([]);
+  const [jarvisRoutines, setJarvisRoutines] = useState<JarvisRoutine[]>([]);
+  const [jarvisEvents, setJarvisEvents] = useState<JarvisLiveEvent[]>([]);
+  const [jarvisTelemetry, setJarvisTelemetry] = useState<JarvisSystemTelemetry | null>(null);
+  const [latestJarvisEvent, setLatestJarvisEvent] = useState<JarvisLiveEvent | null>(null);
+  const [liveToolActivity, setLiveToolActivity] = useState<LiveToolActivityItem | null>(null);
+  const seenJarvisEventsRef = useRef<Set<string>>(new Set());
+
   const [remoteToken, setRemoteToken] = useState<string | null>(() => getSession()?.token ?? null);
   const [remoteRole, setRemoteRole] = useState<'host' | 'android'>(() => getSession()?.role ?? 'host');
+  const [relayRoomId, setRelayRoomId] = useState<string | null>(() => getSession()?.relayRoomId ?? null);
+  const [remoteDeviceName, setRemoteDeviceName] = useState<string | undefined>(() => getSession()?.deviceName);
   const [initialAndroidMode, setInitialAndroidMode] = useState(false);
 
   // Global search modal state
@@ -208,11 +245,33 @@ export default function App() {
         zaraDesktop?: {
           isElectron?: boolean;
           onAppClosing?: (cb: () => void) => () => void;
-          requestAppClose?: () => void;
+          requestAppClose?: (forceQuit?: boolean) => void;
           confirmAppClosed?: () => void;
+          minimizeToTray?: () => void;
+          notifyNative?: (title: string, body: string) => void;
         };
       }
     ).zaraDesktop;
+
+  const handleIncomingJarvisEvent = useCallback((ev: JarvisLiveEvent) => {
+    if (!ev?.id) return;
+    if (seenJarvisEventsRef.current.has(ev.id)) return;
+    seenJarvisEventsRef.current.add(ev.id);
+    if (seenJarvisEventsRef.current.size > 160) {
+      const first = seenJarvisEventsRef.current.values().next().value;
+      if (first) seenJarvisEventsRef.current.delete(first);
+    }
+    setJarvisEvents((prev) => [ev, ...prev.filter((e) => e.id !== ev.id)].slice(0, 40));
+    setLatestJarvisEvent(ev);
+    if (
+      ev.kind === 'proactive' ||
+      ev.kind === 'system_alert' ||
+      ev.kind === 'mission_done' ||
+      ev.kind === 'mission_start'
+    ) {
+      getDesktopBridge()?.notifyNative?.(ev.title, ev.message);
+    }
+  }, []);
 
   // Auto-complete opening animation once workspace data is loaded
   useEffect(() => {
@@ -239,7 +298,7 @@ export default function App() {
     const bridge = getDesktopBridge();
     setLifecyclePhase('closing');
     if (bridge?.isElectron && bridge.requestAppClose) {
-      bridge.requestAppClose();
+      bridge.requestAppClose(true);
       return;
     }
     window.setTimeout(() => {
@@ -278,6 +337,8 @@ export default function App() {
   const remoteSocket = useRemoteSocket({
     token: remoteToken,
     role: remoteRole,
+    relayRoomId,
+    deviceName: remoteDeviceName,
     onIncomingCall: (call) => {
       setCallLogs((prev) => [call, ...prev.filter((c) => c.id !== call.id)].slice(0, 20));
       notify(`ZARA কল করছে: ${call.reason}`);
@@ -306,6 +367,9 @@ export default function App() {
       }
       void refreshRemoteStatus();
     },
+    onRemoteStatusUpdated: (nextStatus) => {
+      setRemoteStatus(nextStatus);
+    },
     onDeviceActionRequest: async (action, params) => {
       if (!executeDeviceActionRef.current) {
         return { ok: false, summary: 'Android bridge not initialized.' };
@@ -320,8 +384,31 @@ export default function App() {
     },
     onUnauthorized: () => {
       setRemoteToken(null);
+      setRelayRoomId(null);
       saveSession(null);
       notify('Remote session expired. Please unlock again.');
+    },
+    onJarvisEvent: handleIncomingJarvisEvent,
+    onJarvisMission: (mission, missions) => {
+      if (Array.isArray(missions)) {
+        setJarvisMissions(missions);
+      } else {
+        setJarvisMissions((prev) =>
+          [mission, ...prev.filter((m) => m.id !== mission.id)].slice(0, 30),
+        );
+      }
+    },
+    onJarvisTelemetry: (telemetry) => {
+      setJarvisTelemetry(telemetry);
+    },
+    onJarvisAutonomy: (autonomy) => {
+      setJarvisAutonomy(autonomy);
+    },
+    onJarvisRoutines: (routines) => {
+      setJarvisRoutines(routines);
+    },
+    onJarvisToolLive: (payload) => {
+      setLiveToolActivity(payload);
     },
   });
 
@@ -477,10 +564,21 @@ export default function App() {
         if (data.callLogs) setCallLogs(data.callLogs);
         if (data.deviceActionLogs) setDeviceActionLogs(data.deviceActionLogs);
         if (data.selfUpdates) setSelfUpdates(data.selfUpdates);
+        if (data.jarvisAutonomy) setJarvisAutonomy(data.jarvisAutonomy);
+        if (data.jarvisMissions) setJarvisMissions(data.jarvisMissions);
+        if (data.jarvisRoutines) setJarvisRoutines(data.jarvisRoutines);
+        if (data.jarvisEvents) {
+          setJarvisEvents(data.jarvisEvents);
+          for (const ev of data.jarvisEvents) {
+            if (ev?.id) seenJarvisEventsRef.current.add(ev.id);
+          }
+        }
+        if (data.jarvisTelemetry) setJarvisTelemetry(data.jarvisTelemetry);
 
         const params = new URLSearchParams(window.location.search);
         const isRemoteUrl = params.get('remote') === '1';
         const pairCode = params.get('pair')?.trim();
+        const urlRelayRoom = params.get('relayRoom')?.trim() || '';
 
         if (isRemoteUrl) {
           setInitialAndroidMode(true);
@@ -490,23 +588,42 @@ export default function App() {
           setBrainWizardOpen(true);
         }
 
-        if (pairCode) {
-          window.history.replaceState({}, '', `${window.location.pathname}?remote=1`);
+        if (pairCode && !getSession()?.token) {
+          const nextSearch = urlRelayRoom
+            ? `?remote=1&relayRoom=${encodeURIComponent(urlRelayRoom)}`
+            : '?remote=1';
+          window.history.replaceState({}, '', `${window.location.pathname}${nextSearch}`);
           try {
-            const authRes = await authFetch('/api/remote/auth', {
+            const endpoint = urlRelayRoom ? '/api/relay/pair' : '/api/remote/auth';
+            const authRes = await authFetch(endpoint, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ pairingCode: pairCode, role: 'android' }),
+              body: JSON.stringify({
+                pairingCode: pairCode,
+                role: 'android',
+                deviceName: 'Android Companion',
+              }),
             });
             const authData = (await authRes.json()) as {
               token?: string;
               role?: 'host' | 'android';
+              relayRoomId?: string;
               remoteStatus?: RemoteAccessStatus;
               error?: string;
             };
             if (active && authRes.ok && authData.token) {
+              saveSession({
+                token: authData.token,
+                role: authData.role || 'android',
+                ...(authData.relayRoomId || urlRelayRoom
+                  ? { relayRoomId: authData.relayRoomId || urlRelayRoom }
+                  : {}),
+              });
               setRemoteToken(authData.token);
               setRemoteRole(authData.role || 'android');
+              if (authData.relayRoomId || urlRelayRoom) {
+                setRelayRoomId(authData.relayRoomId || urlRelayRoom);
+              }
               if (authData.remoteStatus) setRemoteStatus(authData.remoteStatus);
               notify('Android ফোন সফলভাবে ZARA-র সাথে যুক্ত হয়েছে!');
             } else if (active && authData.error) {
@@ -526,6 +643,193 @@ export default function App() {
       active = false;
     };
   }, [notify]);
+
+  // Real-time Jarvis Background Event & Telemetry Stream (/api/jarvis/stream)
+  useEffect(() => {
+    let closed = false;
+    let abortCtrl: AbortController | null = null;
+    let reconnectTimer: number | null = null;
+
+    const connectSse = async () => {
+      if (closed) return;
+      abortCtrl = new AbortController();
+      try {
+        const res = await authFetch('/api/jarvis/stream', { signal: abortCtrl.signal });
+        if (!res.ok || !res.body) throw new Error(`SSE HTTP ${res.status}`);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let eventName = '';
+        while (!closed) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+          for (const rawLine of lines) {
+            const line = rawLine.trimEnd();
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              const raw = line.slice(5).trim();
+              if (!raw) continue;
+              try {
+                const payload = JSON.parse(raw) as Record<string, unknown>;
+                if (eventName === 'snapshot') {
+                  if (payload.autonomy) setJarvisAutonomy(payload.autonomy as JarvisAutonomyConfig);
+                  if (Array.isArray(payload.missions)) setJarvisMissions(payload.missions as JarvisMission[]);
+                  if (Array.isArray(payload.routines)) setJarvisRoutines(payload.routines as JarvisRoutine[]);
+                  if (payload.telemetry) setJarvisTelemetry(payload.telemetry as JarvisSystemTelemetry);
+                  if (Array.isArray(payload.events)) {
+                    const evList = payload.events as JarvisLiveEvent[];
+                    setJarvisEvents(evList);
+                    for (const ev of evList) {
+                      if (ev?.id) seenJarvisEventsRef.current.add(ev.id);
+                    }
+                  }
+                } else if (eventName === 'jarvis_event' && payload.event) {
+                  handleIncomingJarvisEvent(payload.event as JarvisLiveEvent);
+                } else if (eventName === 'mission' && payload.mission) {
+                  if (Array.isArray(payload.missions)) {
+                    setJarvisMissions(payload.missions as JarvisMission[]);
+                  } else {
+                    const m = payload.mission as JarvisMission;
+                    setJarvisMissions((prev) =>
+                      [m, ...prev.filter((x) => x.id !== m.id)].slice(0, 30),
+                    );
+                  }
+                } else if (eventName === 'telemetry' && payload.telemetry) {
+                  setJarvisTelemetry(payload.telemetry as JarvisSystemTelemetry);
+                } else if (eventName === 'autonomy' && payload.autonomy) {
+                  setJarvisAutonomy(payload.autonomy as JarvisAutonomyConfig);
+                } else if (eventName === 'routines' && Array.isArray(payload.routines)) {
+                  setJarvisRoutines(payload.routines as JarvisRoutine[]);
+                } else if (eventName === 'tool_live') {
+                  setLiveToolActivity(payload as unknown as LiveToolActivityItem);
+                }
+              } catch {
+                // Ignore malformed SSE JSON chunk
+              }
+            }
+          }
+        }
+      } catch {
+        // Reconnect gracefully after short backoff
+      }
+      if (!closed) {
+        reconnectTimer = window.setTimeout(() => void connectSse(), 3500);
+      }
+    };
+
+    void connectSse();
+    return () => {
+      closed = true;
+      abortCtrl?.abort();
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    };
+  }, [handleIncomingJarvisEvent]);
+
+  const handleUpdateJarvisAutonomy = useCallback(async (patch: Partial<JarvisAutonomyConfig>) => {
+    setJarvisAutonomy((prev) => ({ ...prev, ...patch }));
+    try {
+      const res = await authFetch('/api/jarvis/autonomy', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = (await res.json()) as { autonomy?: JarvisAutonomyConfig };
+      if (data.autonomy) setJarvisAutonomy(data.autonomy);
+    } catch {
+      notify('Could not update Jarvis autonomy settings.');
+    }
+  }, [notify]);
+
+  const handleStartJarvisMission = useCallback(
+    async (goal: string, title?: string) => {
+      try {
+        const res = await authFetch('/api/jarvis/missions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ goal, title, threadId: activeThreadId || undefined }),
+        });
+        const data = (await res.json()) as {
+          jarvisMissions?: JarvisMission[];
+          missions?: JarvisMission[];
+          error?: string;
+        };
+        if (!res.ok) throw new Error(data.error || 'Could not start mission');
+        if (Array.isArray(data.missions)) setJarvisMissions(data.missions);
+        else if (Array.isArray(data.jarvisMissions)) setJarvisMissions(data.jarvisMissions);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Mission start failed.');
+      }
+    },
+    [activeThreadId, notify],
+  );
+
+  const handleCancelJarvisMission = useCallback(
+    async (missionId: string) => {
+      try {
+        const res = await authFetch(`/api/jarvis/missions/${encodeURIComponent(missionId)}`, {
+          method: 'DELETE',
+        });
+        const data = (await res.json()) as { missions?: JarvisMission[] };
+        if (Array.isArray(data.missions)) setJarvisMissions(data.missions);
+      } catch {
+        notify('Could not cancel mission.');
+      }
+    },
+    [notify],
+  );
+
+  const handleTriggerJarvisPulse = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/jarvis/pulse', { method: 'POST' });
+      const data = (await res.json()) as {
+        event?: JarvisLiveEvent | null;
+        events?: JarvisLiveEvent[];
+        telemetry?: JarvisSystemTelemetry;
+      };
+      if (Array.isArray(data.events)) setJarvisEvents(data.events);
+      if (data.telemetry) setJarvisTelemetry(data.telemetry);
+      if (data.event) handleIncomingJarvisEvent(data.event);
+    } catch {
+      notify('Could not run proactive Jarvis check.');
+    }
+  }, [handleIncomingJarvisEvent, notify]);
+
+  const handleToggleJarvisRoutine = useCallback(
+    async (id: string, enabled: boolean) => {
+      try {
+        const res = await authFetch(`/api/jarvis/routines/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled }),
+        });
+        const data = (await res.json()) as { routines?: JarvisRoutine[] };
+        if (Array.isArray(data.routines)) setJarvisRoutines(data.routines);
+      } catch {
+        notify('Could not update routine.');
+      }
+    },
+    [notify],
+  );
+
+  const handleRunJarvisRoutine = useCallback(
+    async (id: string) => {
+      try {
+        const res = await authFetch(`/api/jarvis/routines/${encodeURIComponent(id)}/run`, {
+          method: 'POST',
+        });
+        const data = (await res.json()) as { missions?: JarvisMission[]; routines?: JarvisRoutine[] };
+        if (Array.isArray(data.missions)) setJarvisMissions(data.missions);
+        if (Array.isArray(data.routines)) setJarvisRoutines(data.routines);
+      } catch {
+        notify('Could not run routine.');
+      }
+    },
+    [notify],
+  );
 
   // Search query effect
   useEffect(() => {
@@ -1522,6 +1826,19 @@ export default function App() {
               onUnlockRemote={handleDashboardUnlockRemote}
               onTriggerQuickRemoteAction={handleDashboardRemoteAction}
               onTriggerQuickCall={handleDashboardQuickCall}
+              jarvisAutonomy={jarvisAutonomy}
+              jarvisMissions={jarvisMissions}
+              jarvisRoutines={jarvisRoutines}
+              jarvisEvents={jarvisEvents}
+              jarvisTelemetry={jarvisTelemetry}
+              latestJarvisEvent={latestJarvisEvent}
+              liveToolActivity={liveToolActivity}
+              onUpdateJarvisAutonomy={handleUpdateJarvisAutonomy}
+              onStartJarvisMission={handleStartJarvisMission}
+              onCancelJarvisMission={handleCancelJarvisMission}
+              onTriggerJarvisPulse={handleTriggerJarvisPulse}
+              onToggleJarvisRoutine={handleToggleJarvisRoutine}
+              onRunJarvisRoutine={handleRunJarvisRoutine}
               onNotify={notify}
             />
           )}
@@ -1593,14 +1910,17 @@ export default function App() {
               languageMode={settings.languageMode}
               autoListen={settings.autoListen ?? true}
               initialAndroidMode={initialAndroidMode}
-              onSetRemoteSession={(token, role, status) => {
+              onSetRemoteSession={(token, role, status, nextRelayRoomId, nextDeviceName) => {
                 setRemoteToken(token);
                 setRemoteRole(role);
+                setRelayRoomId(nextRelayRoomId ?? null);
+                setRemoteDeviceName(nextDeviceName);
                 setRemoteStatus(status);
               }}
               onClearRemoteSession={() => {
                 setRemoteToken(null);
-      saveSession(null);
+                setRelayRoomId(null);
+                saveSession(null);
                 notify('Remote Access লক করা হয়েছে।');
               }}
               onUpdateStatus={(status, nextLogs, nextDeviceLogs) => {

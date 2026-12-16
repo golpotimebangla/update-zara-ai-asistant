@@ -27,12 +27,15 @@ import {
   MicOff,
   Minimize2,
   Moon,
+  Play,
+  Radio,
   RefreshCw,
   Send,
   Share2,
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
+  Sparkles,
   Square,
   Sun,
   Terminal,
@@ -61,6 +64,7 @@ import {
   type MechFeedbackKind,
 } from '../utils/mechFeedback';
 import { detectVoiceUiCommand } from '../utils/voiceCommands';
+import type { LiveToolActivityItem } from '../App';
 import type {
   AgentProfile,
   AndroidDeviceActionType,
@@ -71,6 +75,12 @@ import type {
   ConnectedRemoteDevice,
   DhakaDayPeriod,
   DhakaEnvironmentPayload,
+  JarvisAutonomyConfig,
+  JarvisLiveEvent,
+  JarvisMission,
+  JarvisProactivityLevel,
+  JarvisRoutine,
+  JarvisSystemTelemetry,
   LanguageMode,
   MemoryCategory,
   MemoryItem,
@@ -144,6 +154,19 @@ interface CommandHomeProps {
     params?: Record<string, unknown>,
   ) => Promise<void>;
   onTriggerQuickCall: () => Promise<void>;
+  jarvisAutonomy?: JarvisAutonomyConfig;
+  jarvisMissions?: JarvisMission[];
+  jarvisRoutines?: JarvisRoutine[];
+  jarvisEvents?: JarvisLiveEvent[];
+  jarvisTelemetry?: JarvisSystemTelemetry | null;
+  latestJarvisEvent?: JarvisLiveEvent | null;
+  liveToolActivity?: LiveToolActivityItem | null;
+  onUpdateJarvisAutonomy?: (patch: Partial<JarvisAutonomyConfig>) => Promise<void>;
+  onStartJarvisMission?: (goal: string, title?: string) => Promise<void>;
+  onCancelJarvisMission?: (missionId: string) => Promise<void>;
+  onTriggerJarvisPulse?: () => Promise<void>;
+  onToggleJarvisRoutine?: (id: string, enabled: boolean) => Promise<void>;
+  onRunJarvisRoutine?: (id: string) => Promise<void>;
   onNotify: (msg: string) => void;
 }
 
@@ -325,10 +348,25 @@ export default function CommandHome({
   onOpenConference,
   onCreateThread,
   onStreamCompleted,
+  jarvisAutonomy,
+  jarvisMissions = [],
+  jarvisRoutines = [],
+  jarvisTelemetry,
+  latestJarvisEvent,
+  liveToolActivity,
+  onUpdateJarvisAutonomy,
+  onStartJarvisMission,
+  onCancelJarvisMission,
+  onTriggerJarvisPulse,
+  onToggleJarvisRoutine,
+  onRunJarvisRoutine,
   onNotify,
 }: CommandHomeProps) {
   const design = { ...DEFAULT_CLIENT_UI_DESIGN, ...(uiDesign ?? {}) };
   const [openModule, setOpenModule] = useState<LeftModule | null>(null);
+  const [jarvisPanelOpen, setJarvisPanelOpen] = useState(false);
+  const [missionGoalInput, setMissionGoalInput] = useState('');
+  const [pulsingJarvis, setPulsingJarvis] = useState(false);
   const [textBoxOpen, setTextBoxOpen] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [deckScale, setDeckScale] = useState<'compact' | 'standard' | 'expanded'>(() => {
@@ -433,6 +471,9 @@ export default function CommandHome({
   const pendingGestureWelcomeRef = useRef<string | null>(null);
   const onInitialWelcomePlayedRef = useRef(onInitialWelcomePlayed);
   onInitialWelcomePlayedRef.current = onInitialWelcomePlayed;
+  const lastLiveSpeakAtRef = useRef(0);
+  const handledJarvisEventIdRef = useRef<string | null>(null);
+  const lastLiveToolKeyRef = useRef<string>('');
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(true);
 
@@ -1265,6 +1306,29 @@ export default function CommandHome({
                   isFail ? 'Brain Failover' : `Brain · ${payload.brain || 'active'}`,
                   detail,
                 );
+              } else if (eventName === 'tool_start') {
+                const toolName = String(payload.name || 'tool');
+                const detail = String(payload.detail || `Running ${toolName}...`);
+                setLiveStageLabel(detail);
+                pushAnalysis('tool', `Live · ${toolName}`, detail);
+              } else if (eventName === 'tool_progress') {
+                const stage = String(payload.stage || payload.name || 'Progress');
+                const detail = String(payload.detail || 'Working...');
+                const pct =
+                  typeof payload.progressPct === 'number' ? ` (${payload.progressPct}%)` : '';
+                setLiveStageLabel(`${stage}${pct}`);
+                pushAnalysis('tool', `${stage}${pct}`, detail);
+                const speakHint = typeof payload.speakHint === 'string' ? payload.speakHint.trim() : '';
+                if (
+                  speakHint &&
+                  autoSpeak &&
+                  (jarvisAutonomy?.liveVoiceUpdates ?? true) &&
+                  !speakingRef.current &&
+                  Date.now() - lastLiveSpeakAtRef.current >= 16_000
+                ) {
+                  lastLiveSpeakAtRef.current = Date.now();
+                  void speakReply(speakHint, { quietAutoplayBlock: true });
+                }
               } else if (eventName === 'tool') {
                 const actions = (payload.actions || []) as ToolActionLog[];
                 for (const act of actions) {
@@ -1341,6 +1405,7 @@ export default function CommandHome({
       activeThreadId,
       autoSpeak,
       captureBackgroundWebcamFrame,
+      jarvisAutonomy?.liveVoiceUpdates,
       onCreateThread,
       onNavigate,
       onNotify,
@@ -1466,6 +1531,62 @@ export default function CommandHome({
     autoListen &&
     !speaking &&
     (autoVoice.isSpeechDetected || Boolean(autoVoice.interimTranscript.trim()) || transcribingAuto);
+
+  // React immediately to proactive Jarvis events & live background/remote tool activity
+  useEffect(() => {
+    if (!latestJarvisEvent || handledJarvisEventIdRef.current === latestJarvisEvent.id) return;
+    handledJarvisEventIdRef.current = latestJarvisEvent.id;
+    const isWarn = latestJarvisEvent.kind === 'system_alert';
+    pushAnalysis(
+      isWarn ? 'warning' : latestJarvisEvent.kind === 'mission_done' ? 'output' : 'brain',
+      `Jarvis · ${latestJarvisEvent.title}`,
+      latestJarvisEvent.message,
+      latestJarvisEvent.createdAt,
+    );
+    if (latestJarvisEvent.kind === 'mission_done' || latestJarvisEvent.kind === 'system_alert') {
+      onNotify(latestJarvisEvent.title);
+    }
+    const textToSpeak = (latestJarvisEvent.speakText || latestJarvisEvent.message || '').trim();
+    if (
+      latestJarvisEvent.shouldSpeak &&
+      textToSpeak &&
+      autoSpeak &&
+      !streamingRef.current &&
+      !speakingRef.current &&
+      !autoVoice.isSpeechDetected &&
+      geminiVoice.phase === 'idle'
+    ) {
+      void speakReply(textToSpeak, { quietAutoplayBlock: true });
+    }
+  }, [
+    autoSpeak,
+    autoVoice.isSpeechDetected,
+    geminiVoice.phase,
+    latestJarvisEvent,
+    onNotify,
+    pushAnalysis,
+    speakReply,
+  ]);
+
+  useEffect(() => {
+    if (!liveToolActivity || liveToolActivity.source === 'web') return;
+    const key = `${liveToolActivity.timestamp || ''}-${liveToolActivity.phase}-${liveToolActivity.stage}-${liveToolActivity.detail}`;
+    if (lastLiveToolKeyRef.current === key) return;
+    lastLiveToolKeyRef.current = key;
+    const pct =
+      typeof liveToolActivity.progressPct === 'number' ? ` (${liveToolActivity.progressPct}%)` : '';
+    setLiveStageLabel(
+      liveToolActivity.phase === 'done'
+        ? 'SYSTEM READY'
+        : `${liveToolActivity.stage}${pct}`,
+    );
+    pushAnalysis('tool', `${liveToolActivity.stage}${pct}`, liveToolActivity.detail);
+  }, [liveToolActivity, pushAnalysis]);
+
+  const activeMissions = useMemo(
+    () => jarvisMissions.filter((m) => m.status === 'running' || m.status === 'queued'),
+    [jarvisMissions],
+  );
 
   const readyBrainsCount = brains.filter((b) => b.status === 'ready').length;
   const activeBrainLabel = brains.find((b) => b.id === primaryBrain)?.name || primaryBrain;
@@ -1871,9 +1992,113 @@ export default function CommandHome({
                       ))}
                     </div>
                   ) : null}
+
+                  {/* Jarvis Real-Time Autonomous Strip */}
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        feedback('click');
+                        setJarvisPanelOpen((prev) => !prev);
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 transition-colors ${
+                        jarvisAutonomy?.enabled
+                          ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25'
+                          : 'border-slate-700 bg-[#08101C] text-slate-400 hover:border-slate-600'
+                      }`}
+                    >
+                      <Radio className={`h-3 w-3 ${jarvisAutonomy?.enabled ? 'animate-pulse text-cyan-300' : 'text-slate-500'}`} />
+                      <span>
+                        {jarvisAutonomy?.enabled
+                          ? `JARVIS ${jarvisAutonomy.proactivityLevel === 'jarvis_full' ? 'FULL' : jarvisAutonomy.proactivityLevel === 'balanced' ? 'BALANCED' : 'QUIET'}`
+                          : 'JARVIS PAUSED'}
+                      </span>
+                    </button>
+
+                    {jarvisTelemetry && (
+                      <span className="rounded border border-slate-800 bg-[#08101C] px-2 py-0.5 text-slate-300 tabular-nums">
+                        CPU {jarvisTelemetry.cpuLoadPct}% · RAM {jarvisTelemetry.ramUsedPct}%
+                        {jarvisTelemetry.activeProcessName ? ` · App: ${jarvisTelemetry.activeProcessName}` : ''}
+                      </span>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={pulsingJarvis}
+                      onClick={() => {
+                        feedback('engage');
+                        setPulsingJarvis(true);
+                        void onTriggerJarvisPulse?.().finally(() => setPulsingJarvis(false));
+                      }}
+                      title={languageMode === 'en' ? 'Ask Jarvis for proactive check-in right now' : 'জারাকে নিজে থেকে এখনই চেক-ইন করতে বলুন'}
+                      className="inline-flex items-center gap-1 rounded border border-teal-500/40 bg-teal-500/10 px-2 py-0.5 text-teal-200 transition-colors hover:bg-teal-500/20 disabled:opacity-50"
+                    >
+                      {pulsingJarvis ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+                      <span>{languageMode === 'en' ? 'Pulse' : 'চেক-ইন'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        feedback('click');
+                        setJarvisPanelOpen((prev) => !prev);
+                      }}
+                      className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 transition-colors ${
+                        jarvisPanelOpen || activeMissions.length > 0
+                          ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
+                          : 'border-slate-700 bg-[#08101C] text-slate-300 hover:border-cyan-400/45'
+                      }`}
+                    >
+                      <Zap className="h-3 w-3" />
+                      <span>
+                        {activeMissions.length > 0
+                          ? `${activeMissions.length} Active Mission`
+                          : `Missions (${jarvisMissions.length}) · Routines (${jarvisRoutines.filter((r) => r.enabled).length})`}
+                      </span>
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
+
+            {/* Live Active Mission Progress Tracker (auto-appears while Jarvis runs tasks autonomously) */}
+            {activeMissions.length > 0 && (
+              <div className="space-y-2 rounded border border-cyan-500/40 bg-[#071324] p-2.5 text-xs">
+                {activeMissions.slice(0, 2).map((m) => (
+                  <div key={m.id} className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-cyan-300" />
+                        <span className="truncate font-mono text-[11px] font-semibold text-cyan-100">
+                          {m.title}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-mono text-[10px] text-cyan-300 tabular-nums">
+                          {m.progressPct}%
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void onCancelJarvisMission?.(m.id)}
+                          className="rounded border border-rose-500/40 px-1.5 py-0.5 text-[10px] text-rose-200 hover:bg-rose-500/15"
+                        >
+                          Stop
+                        </button>
+                      </div>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className="h-full bg-gradient-to-r from-cyan-400 to-teal-400 transition-all duration-300"
+                        style={{ width: `${Math.max(4, Math.min(100, m.progressPct))}%` }}
+                      />
+                    </div>
+                    <p className="truncate font-mono text-[10px] text-slate-300">
+                      {m.currentStepLabel}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {/* Circuit Nodes (Left) -> Animated PCB Traces -> Center Smoke Core */}
             <div className="flex flex-col items-stretch justify-center gap-3 md:flex-row md:items-center md:gap-0">
@@ -2554,6 +2779,186 @@ export default function CommandHome({
               }}
             />
           </div>
+
+          {/* Expandable Jarvis Autonomy, Background Missions & Scheduled Routines Panel */}
+          {jarvisPanelOpen && (
+            <div className="animate-zara-panel space-y-3 rounded-lg border border-cyan-500/40 bg-[#050A13] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+                <div className="flex items-center gap-2">
+                  <Radio className="h-4 w-4 text-cyan-400" />
+                  <span className="font-mono text-xs font-semibold uppercase tracking-wider text-slate-100">
+                    JARVIS AUTONOMOUS ENGINE
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {(['jarvis_full', 'balanced', 'quiet'] as JarvisProactivityLevel[]).map((lvl) => (
+                    <button
+                      key={lvl}
+                      type="button"
+                      onClick={() => {
+                        feedback('toggle');
+                        void onUpdateJarvisAutonomy?.({ enabled: true, proactivityLevel: lvl });
+                      }}
+                      className={`rounded border px-2 py-1 font-mono transition-colors ${
+                        jarvisAutonomy?.enabled && jarvisAutonomy.proactivityLevel === lvl
+                          ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100'
+                          : 'border-slate-700 bg-[#08101C] text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {lvl === 'jarvis_full' ? 'Jarvis Full' : lvl === 'balanced' ? 'Balanced' : 'Quiet'}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      feedback('toggle');
+                      void onUpdateJarvisAutonomy?.({
+                        liveVoiceUpdates: !(jarvisAutonomy?.liveVoiceUpdates ?? true),
+                      });
+                    }}
+                    className={`rounded border px-2 py-1 font-mono ${
+                      jarvisAutonomy?.liveVoiceUpdates
+                        ? 'border-teal-400/55 bg-teal-500/15 text-teal-200'
+                        : 'border-slate-700 bg-[#08101C] text-slate-400'
+                    }`}
+                  >
+                    {jarvisAutonomy?.liveVoiceUpdates ? 'Live Voice: ON' : 'Live Voice: OFF'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setJarvisPanelOpen(false)}
+                    aria-label="Close Jarvis panel"
+                    className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Start Autonomous Background Mission */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const g = missionGoalInput.trim();
+                  if (!g) return;
+                  feedback('engage');
+                  setMissionGoalInput('');
+                  void onStartJarvisMission?.(g);
+                }}
+                className="flex flex-col gap-2 sm:flex-row"
+              >
+                <input
+                  type="text"
+                  value={missionGoalInput}
+                  onChange={(e) => setMissionGoalInput(e.target.value)}
+                  placeholder={
+                    languageMode === 'en'
+                      ? 'Assign autonomous mission (ZARA plans, executes & reports live)...'
+                      : 'স্বয়ংক্রিয় মিশন দিন (জারা নিজে পরিকল্পনা করে ধাপে ধাপে সম্পন্ন করবে)...'
+                  }
+                  className="min-w-0 flex-1 rounded border border-slate-700 bg-[#08101C] px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!missionGoalInput.trim()}
+                  className="inline-flex items-center justify-center gap-1.5 rounded bg-cyan-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-45 whitespace-nowrap"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  <span>{languageMode === 'en' ? 'Launch Mission' : 'মিশন চালু'}</span>
+                </button>
+              </form>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {/* Recent Autonomous Missions */}
+                <div className="space-y-1.5">
+                  <p className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Autonomous Missions ({jarvisMissions.length})
+                  </p>
+                  {jarvisMissions.length === 0 ? (
+                    <p className="rounded border border-slate-800 bg-[#08101C] px-3 py-2 text-[11px] text-slate-500">
+                      {languageMode === 'en'
+                        ? 'No missions launched yet.'
+                        : 'এখনও কোনো স্বয়ংক্রিয় মিশন চালানো হয়নি।'}
+                    </p>
+                  ) : (
+                    <div className="max-h-40 space-y-1.5 overflow-y-auto pr-1">
+                      {jarvisMissions.slice(0, 5).map((m) => (
+                        <div
+                          key={m.id}
+                          className="rounded border border-slate-800 bg-[#08101C] px-2.5 py-2 text-[11px]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate font-medium text-slate-100">{m.title}</span>
+                            <span
+                              className={`font-mono text-[10px] shrink-0 ${
+                                m.status === 'completed'
+                                  ? 'text-emerald-400'
+                                  : m.status === 'failed' || m.status === 'cancelled'
+                                    ? 'text-rose-400'
+                                    : 'text-cyan-300'
+                              }`}
+                            >
+                              {m.status === 'running' ? `${m.progressPct}%` : m.status}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 line-clamp-2 text-[10px] text-slate-400">
+                            {m.resultSummary || m.error || m.currentStepLabel}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Scheduled & Event Routines */}
+                <div className="space-y-1.5">
+                  <p className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Scheduled Routines ({jarvisRoutines.length})
+                  </p>
+                  <div className="max-h-40 space-y-1.5 overflow-y-auto pr-1">
+                    {jarvisRoutines.map((rt) => (
+                      <div
+                        key={rt.id}
+                        className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-[#08101C] px-2.5 py-2 text-[11px]"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate font-medium text-slate-100">{rt.name}</p>
+                          <p className="truncate text-[10px] text-slate-400">
+                            {rt.triggerType === 'daily_time'
+                              ? `Daily @ ${rt.dailyTime || '09:00'} Dhaka`
+                              : rt.triggerType === 'interval'
+                                ? `Every ${rt.intervalMinutes || 60}m`
+                                : rt.eventType || 'Event'}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void onRunJarvisRoutine?.(rt.id)}
+                            title="Run routine now"
+                            className="rounded border border-cyan-500/40 px-2 py-0.5 font-mono text-[10px] text-cyan-200 hover:bg-cyan-500/15"
+                          >
+                            Run
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void onToggleJarvisRoutine?.(rt.id, !rt.enabled)}
+                            className={`rounded border px-2 py-0.5 font-mono text-[10px] ${
+                              rt.enabled
+                                ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200'
+                                : 'border-slate-700 text-slate-400'
+                            }`}
+                          >
+                            {rt.enabled ? 'ON' : 'OFF'}
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Expandable Inspector Deck for Left Module (Memory / Brain / Agent) */}
           {openModule && (

@@ -1,7 +1,9 @@
+import type http from 'http';
 import type { NextFunction, Request, Response } from 'express';
 import { verifyRemoteToken } from './services/remoteAuth.js';
 
 const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const NATIVE_SHELL_ORIGINS = new Set([
   'capacitor://localhost',
   'ionic://localhost',
@@ -9,9 +11,44 @@ const NATIVE_SHELL_ORIGINS = new Set([
   'http://localhost',
 ]);
 
+function extractHostnameWithoutPort(hostHeader: string | undefined): string {
+  const first = String(hostHeader || '').split(',')[0].trim().toLowerCase();
+  if (!first) return '';
+  if (first.startsWith('[')) {
+    const closeIdx = first.indexOf(']');
+    return closeIdx > 0 ? first.slice(0, closeIdx + 1) : first;
+  }
+  const colonIdx = first.indexOf(':');
+  return colonIdx > 0 ? first.slice(0, colonIdx) : first;
+}
+
+export function isLocalIncomingMessage(req: http.IncomingMessage): boolean {
+  const headers = req.headers;
+  const proxyHeaders = [
+    headers['x-forwarded-for'],
+    headers['cf-connecting-ip'],
+    headers['x-real-ip'],
+    headers['forwarded'],
+    headers['x-forwarded-host'],
+  ];
+  if (proxyHeaders.some((val) => val && String(val).trim().length > 0)) {
+    return false;
+  }
+  const remoteIp = req.socket?.remoteAddress || '';
+  if (!LOOPBACK_IPS.has(remoteIp)) {
+    return false;
+  }
+  const hostName = extractHostnameWithoutPort(
+    typeof headers.host === 'string' ? headers.host : undefined,
+  );
+  if (hostName && !LOOPBACK_HOSTS.has(hostName)) {
+    return false;
+  }
+  return true;
+}
+
 export function isLocalRequest(req: Request): boolean {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (forwarded && String(forwarded).trim()) {
+  if (!isLocalIncomingMessage(req)) {
     return false;
   }
   const remoteIp = req.socket?.remoteAddress || req.ip || '';
@@ -25,7 +62,7 @@ export function hasValidToken(req: Request): boolean {
   return Boolean(verifyRemoteToken(match[1].trim()));
 }
 
-function isCapacitorOrigin(origin: string | undefined): boolean {
+export function isCapacitorOrigin(origin: string | undefined): boolean {
   return Boolean(origin && NATIVE_SHELL_ORIGINS.has(origin.toLowerCase()));
 }
 
@@ -35,7 +72,13 @@ function isSameOriginMutation(req: Request): boolean {
   }
   const origin = req.header('origin');
   if (!origin) return true;
-  if (isCapacitorOrigin(origin) && (hasValidToken(req) || req.path === '/remote/auth' || req.path === '/remote/claim')) {
+  if (
+    isCapacitorOrigin(origin) &&
+    (hasValidToken(req) ||
+      req.path === '/remote/auth' ||
+      req.path === '/remote/claim' ||
+      req.path === '/relay/pair')
+  ) {
     return true;
   }
   try {
@@ -56,6 +99,8 @@ const PUBLIC_API_PATHS = new Set([
   '/remote/status',
   '/remote/claim',
   '/remote/auth',
+  '/relay/pair',
+  '/relay/status',
   '/whatsapp/webhook',
 ]);
 

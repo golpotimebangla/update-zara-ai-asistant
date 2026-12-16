@@ -785,6 +785,106 @@ export const ZARA_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
       required: ['zara_emotion', 'feeling_note_bn'],
     },
   },
+  {
+    name: 'start_autonomous_mission',
+    description:
+      'Launch a real asynchronous Jarvis multi-step autonomous mission in the background that plans steps, executes tools one by one, streams live progress updates, and announces completion aloud.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: {
+          type: Type.STRING,
+          description: 'Short clear title for the autonomous mission.',
+        },
+        goal: {
+          type: Type.STRING,
+          description: 'Full detailed goal or automation workflow ZARA should execute autonomously.',
+        },
+      },
+      required: ['goal'],
+    },
+  },
+  {
+    name: 'manage_autonomous_routine',
+    description:
+      'Create, list, enable, disable, run immediately, or delete scheduled/recurring Jarvis autonomous routines (e.g., periodic PC checks, daily briefings, task autopilot).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: 'One of: list, create, enable, disable, delete, run_now.',
+        },
+        id_or_name: {
+          type: Type.STRING,
+          description: 'Routine ID or name when toggling, deleting, or running.',
+        },
+        name: {
+          type: Type.STRING,
+          description: 'Routine display name when creating.',
+        },
+        description: {
+          type: Type.STRING,
+          description: 'Short description of what the routine automates.',
+        },
+        prompt: {
+          type: Type.STRING,
+          description: 'Instruction ZARA executes automatically when the routine triggers.',
+        },
+        trigger_type: {
+          type: Type.STRING,
+          description: 'One of: interval, daily_time, event.',
+        },
+        interval_minutes: {
+          type: Type.NUMBER,
+          description: 'Interval in minutes (minimum 5) when trigger_type is interval.',
+        },
+        daily_time: {
+          type: Type.STRING,
+          description: '24h Dhaka time HH:MM (e.g. "09:00" or "22:30") when trigger_type is daily_time.',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'update_autonomy_config',
+    description:
+      'Adjust Jarvis proactivity mode, live voice step announcements, proactive check-in cadence, system monitoring, and automatic task execution settings.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        enabled: {
+          type: Type.BOOLEAN,
+          description: 'Master switch for Jarvis autonomous engine.',
+        },
+        proactivity_level: {
+          type: Type.STRING,
+          description: 'One of: quiet, balanced, jarvis_full.',
+        },
+        live_voice_updates: {
+          type: Type.BOOLEAN,
+          description: 'Speak live task progress and completion updates aloud.',
+        },
+        proactive_check_in_minutes: {
+          type: Type.NUMBER,
+          description: 'Minutes between proactive autonomous check-ins (2 to 60).',
+        },
+        system_monitor_enabled: {
+          type: Type.BOOLEAN,
+          description: 'Monitor CPU, RAM, and active Windows apps proactively.',
+        },
+        auto_execute_tasks: {
+          type: Type.BOOLEAN,
+          description: 'Allow ZARA to run autonomous background missions and routines automatically.',
+        },
+        announce_foreground_app_changes: {
+          type: Type.BOOLEAN,
+          description: 'Proactively acknowledge when the user opens a major desktop app on Windows.',
+        },
+      },
+    },
+  },
 ];
 
 function schemaToJsonSchema(schema: unknown): Record<string, unknown> {

@@ -5,6 +5,12 @@ import type {
   AndroidDeviceActionType,
   AndroidTelemetrySnapshot,
   ConnectedRemoteDevice,
+  JarvisAutonomyConfig,
+  JarvisLiveEvent,
+  JarvisMission,
+  JarvisRoutine,
+  JarvisSystemTelemetry,
+  RemoteAccessStatus,
   WhatsAppCallRecord,
 } from '../types';
 
@@ -34,9 +40,12 @@ export interface RemoteReplyPayload {
 interface UseRemoteSocketOptions {
   token: string | null;
   role: 'host' | 'android';
+  relayRoomId?: string | null;
+  deviceName?: string;
   onIncomingCall: (call: WhatsAppCallRecord) => void;
   onCallUpdated: (call: WhatsAppCallRecord) => void;
   onRemoteReply: (reply: RemoteReplyPayload) => void;
+  onRemoteStatusUpdated?: (status: RemoteAccessStatus) => void;
   onDeviceActionRequest: (
     action: AndroidDeviceActionType,
     params: Record<string, unknown>,
@@ -49,6 +58,21 @@ interface UseRemoteSocketOptions {
   onDeviceActionLog: (record: AndroidDeviceActionRecord) => void;
   onTelemetryUpdated: (telemetry: AndroidTelemetrySnapshot) => void;
   onUnauthorized: () => void;
+  onJarvisEvent?: (event: JarvisLiveEvent) => void;
+  onJarvisMission?: (mission: JarvisMission, missions?: JarvisMission[]) => void;
+  onJarvisTelemetry?: (telemetry: JarvisSystemTelemetry) => void;
+  onJarvisAutonomy?: (autonomy: JarvisAutonomyConfig) => void;
+  onJarvisRoutines?: (routines: JarvisRoutine[]) => void;
+  onJarvisToolLive?: (payload: {
+    phase: 'start' | 'progress' | 'done';
+    name: string;
+    stage: string;
+    detail: string;
+    progressPct?: number;
+    speakHint?: string;
+    source?: string;
+    timestamp?: string;
+  }) => void;
 }
 
 export function useRemoteSocket(opts: UseRemoteSocketOptions) {
@@ -100,13 +124,21 @@ export function useRemoteSocket(opts: UseRemoteSocketOptions) {
 
       const qs = new URLSearchParams({
         role: callbacksRef.current.role,
-        device: callbacksRef.current.role === 'android' ? 'Android Device' : 'ZARA Web Host',
+        device:
+          callbacksRef.current.deviceName ||
+          (callbacksRef.current.role === 'android' ? 'Android Device' : 'ZARA Web Host'),
       });
       if (callbacksRef.current.token) {
         qs.set('token', callbacksRef.current.token);
       }
+      const relayRoom = opts.relayRoomId?.trim();
+      let wsPath = '/ws/remote';
+      if (relayRoom && callbacksRef.current.token) {
+        wsPath = '/ws/relay';
+        qs.set('roomId', relayRoom);
+      }
 
-      const ws = new WebSocket(`${wsBase}/ws/remote?${qs.toString()}`);
+      const ws = new WebSocket(`${wsBase}${wsPath}?${qs.toString()}`);
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -147,6 +179,8 @@ export function useRemoteSocket(opts: UseRemoteSocketOptions) {
           const reply = msg as unknown as RemoteReplyPayload;
           setLastRemoteReply(reply);
           callbacksRef.current.onRemoteReply(reply);
+        } else if (type === 'remote:status' && msg.remoteStatus) {
+          callbacksRef.current.onRemoteStatusUpdated?.(msg.remoteStatus as RemoteAccessStatus);
         } else if (type === 'device:telemetry' && msg.telemetry) {
           callbacksRef.current.onTelemetryUpdated(msg.telemetry as AndroidTelemetrySnapshot);
         } else if (type === 'device:action_log' && msg.record) {
@@ -157,6 +191,32 @@ export function useRemoteSocket(opts: UseRemoteSocketOptions) {
             { ...n, receivedAt: n.receivedAt || new Date().toISOString() },
             ...prev,
           ].slice(0, 25));
+        } else if (type === 'jarvis:event' && msg.event) {
+          callbacksRef.current.onJarvisEvent?.(msg.event as JarvisLiveEvent);
+        } else if (type === 'jarvis:mission' && msg.mission) {
+          callbacksRef.current.onJarvisMission?.(
+            msg.mission as JarvisMission,
+            Array.isArray(msg.missions) ? (msg.missions as JarvisMission[]) : undefined,
+          );
+        } else if (type === 'jarvis:telemetry' && msg.telemetry) {
+          callbacksRef.current.onJarvisTelemetry?.(msg.telemetry as JarvisSystemTelemetry);
+        } else if (type === 'jarvis:autonomy' && msg.autonomy) {
+          callbacksRef.current.onJarvisAutonomy?.(msg.autonomy as JarvisAutonomyConfig);
+        } else if (type === 'jarvis:routines' && Array.isArray(msg.routines)) {
+          callbacksRef.current.onJarvisRoutines?.(msg.routines as JarvisRoutine[]);
+        } else if (type === 'jarvis:tool_live') {
+          callbacksRef.current.onJarvisToolLive?.(
+            msg as unknown as {
+              phase: 'start' | 'progress' | 'done';
+              name: string;
+              stage: string;
+              detail: string;
+              progressPct?: number;
+              speakHint?: string;
+              source?: string;
+              timestamp?: string;
+            },
+          );
         } else if (type === 'device:action' && typeof msg.requestId === 'string') {
           const result = await callbacksRef.current.onDeviceActionRequest(
             msg.action as AndroidDeviceActionType,
@@ -198,7 +258,7 @@ export function useRemoteSocket(opts: UseRemoteSocketOptions) {
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [opts.token, opts.role]);
+  }, [opts.token, opts.role, opts.relayRoomId]);
 
   const acceptCall = useCallback(async (call: WhatsAppCallRecord) => {
     setIncomingCall(null);

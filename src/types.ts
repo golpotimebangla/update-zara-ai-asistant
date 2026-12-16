@@ -260,6 +260,36 @@ export interface AndroidTelemetrySnapshot {
   updatedAt: string;
 }
 
+export interface PairedDeviceRecord {
+  id: string;
+  deviceName: string;
+  role: 'android' | 'host';
+  channel: 'public_tunnel' | 'cloud_relay' | 'direct';
+  pairedAt: string;
+  lastSeenAt: string;
+  revoked?: boolean;
+}
+
+export interface PublicTunnelStatus {
+  provider: 'cloudflared' | 'ssh_localhost_run' | 'none';
+  status: 'stopped' | 'installing' | 'starting' | 'running' | 'error';
+  publicUrl?: string;
+  error?: string;
+  startedAt?: string;
+  autoStart?: boolean;
+}
+
+export interface PublicRelayStatus {
+  mode: 'off' | 'host_connected' | 'server_ready';
+  relayServerUrl: string;
+  roomId?: string;
+  pairingCode?: string;
+  pairingExpiresAt?: string;
+  connected: boolean;
+  connectedPhones: number;
+  error?: string;
+}
+
 export interface RemoteAccessStatus {
   passcodeConfigured: boolean;
   envSecretActive: boolean;
@@ -269,6 +299,11 @@ export interface RemoteAccessStatus {
   autoCallOnAlerts: boolean;
   allowCallTaskExecution: boolean;
   connectedDevicesCount: number;
+  publicUrl?: string;
+  lanUrls?: string[];
+  tunnel?: PublicTunnelStatus;
+  relay?: PublicRelayStatus;
+  pairedDevices?: PairedDeviceRecord[];
   devicePermissions: AndroidPermissionsConfig;
   latestTelemetry?: AndroidTelemetrySnapshot;
 }
@@ -277,6 +312,7 @@ export interface ConnectedRemoteDevice {
   id: string;
   deviceName: string;
   role: 'host' | 'android';
+  channel?: 'public_tunnel' | 'cloud_relay' | 'direct';
   connectedAt: string;
   lastSeenAt: string;
 }
@@ -337,6 +373,11 @@ export interface BootstrapPayload {
   socialAccounts?: SocialAccount[];
   socialPosts?: SocialPost[];
   conferences?: ConferenceSession[];
+  jarvisAutonomy?: JarvisAutonomyConfig;
+  jarvisMissions?: JarvisMission[];
+  jarvisRoutines?: JarvisRoutine[];
+  jarvisEvents?: JarvisLiveEvent[];
+  jarvisTelemetry?: JarvisSystemTelemetry;
 }
 
 export type DhakaDayPeriod = 'morning' | 'noon' | 'afternoon' | 'evening' | 'night';
@@ -739,3 +780,81 @@ export interface CompanionPresenceState {
   lastCheckInSpokenAt?: string;
   frameAvailable: boolean;
 }
+
+export type JarvisProactivityLevel = 'quiet' | 'balanced' | 'jarvis_full';
+
+export interface JarvisAutonomyConfig {
+  enabled: boolean;
+  proactivityLevel: JarvisProactivityLevel;
+  liveVoiceUpdates: boolean;
+  proactiveCheckInMinutes: number;
+  systemMonitorEnabled: boolean;
+  autoExecuteTasks: boolean;
+  announceForegroundAppChanges: boolean;
+}
+
+export interface JarvisMissionStep {
+  id: string;
+  title: string;
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  detail?: string;
+  startedAt?: string;
+  completedAt?: string;
+}
+
+export interface JarvisMission {
+  id: string;
+  title: string;
+  goal: string;
+  source: 'user' | 'autonomous' | 'routine';
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  progressPct: number;
+  currentStepLabel: string;
+  steps: JarvisMissionStep[];
+  resultSummary?: string;
+  error?: string;
+  brainUsed?: BrainProviderId;
+  toolActions: ToolActionLog[];
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface JarvisRoutine {
+  id: string;
+  name: string;
+  description: string;
+  prompt: string;
+  triggerType: 'interval' | 'daily_time' | 'event';
+  intervalMinutes?: number;
+  dailyTime?: string;
+  eventType?: 'high_ram' | 'app_opened' | 'idle_check';
+  enabled: boolean;
+  lastRunAt?: string;
+  lastOutcome?: string;
+  createdAt: string;
+}
+
+export interface JarvisLiveEvent {
+  id: string;
+  kind: 'proactive' | 'mission_start' | 'mission_progress' | 'mission_done' | 'system_alert' | 'routine';
+  title: string;
+  message: string;
+  speakText?: string;
+  shouldSpeak: boolean;
+  missionId?: string;
+  createdAt: string;
+}
+
+export interface JarvisSystemTelemetry {
+  cpuLoadPct: number;
+  ramUsedPct: number;
+  freeRamGb: number;
+  totalRamGb: number;
+  uptimeMinutes: number;
+  activeWindowTitle?: string;
+  activeProcessName?: string;
+  isWindows: boolean;
+  sampledAt: string;
+}
+

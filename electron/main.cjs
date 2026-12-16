@@ -1,12 +1,27 @@
-const { app, BrowserWindow, session, shell, dialog, ipcMain } = require('electron');
+const {
+  app,
+  BrowserWindow,
+  Menu,
+  Notification,
+  Tray,
+  dialog,
+  globalShortcut,
+  ipcMain,
+  nativeImage,
+  session,
+  shell,
+} = require('electron');
 const path = require('path');
 const net = require('net');
 const http = require('http');
 const { pathToFileURL } = require('url');
 
 let mainWindow = null;
+let tray = null;
 let closingConfirmed = false;
 let isShuttingDown = false;
+let forceQuit = false;
+let shownTrayHint = false;
 let fadeTimer = null;
 
 function clearFadeTimer() {
@@ -111,7 +126,7 @@ async function startEmbeddedServer() {
   const dataDir = path.join(app.getPath('userData'), 'data');
 
   process.env.NODE_ENV = 'production';
-  process.env.HOST = '127.0.0.1';
+  process.env.HOST = '0.0.0.0';
   process.env.PORT = String(port);
   process.env.ZARA_DATA_DIR = dataDir;
   process.env.ZARA_DIST_DIR = distDir;
@@ -124,6 +139,74 @@ async function startEmbeddedServer() {
   const baseUrl = `http://127.0.0.1:${port}`;
   await waitForServer(baseUrl);
   return baseUrl;
+}
+
+function showOrFocusWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    const port = process.env.PORT || '3000';
+    createWindow(`http://127.0.0.1:${port}`);
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.setOpacity(1);
+  mainWindow.focus();
+}
+
+function showNativeNotification(title, body) {
+  if (!Notification || !Notification.isSupported()) return;
+  try {
+    const iconPath = path.join(__dirname, '..', 'public', 'pwa-512x512.png');
+    const n = new Notification({
+      title: String(title || 'ZARA AI').slice(0, 80),
+      body: String(body || '').slice(0, 220),
+      icon: iconPath,
+      silent: false,
+    });
+    n.on('click', () => {
+      showOrFocusWindow();
+    });
+    n.show();
+  } catch {
+    // Ignore OS notification errors
+  }
+}
+
+function ensureTray() {
+  if (tray) return;
+  try {
+    const iconPath = path.join(__dirname, '..', 'public', 'pwa-512x512.png');
+    const iconImg = nativeImage.createFromPath(iconPath);
+    tray = new Tray(iconImg.isEmpty() ? iconPath : iconImg.resize({ width: 16, height: 16 }));
+    tray.setToolTip('ZARA AI — Autonomous Jarvis Assistant (Ctrl+Shift+Z)');
+    const menu = Menu.buildFromTemplate([
+      {
+        label: 'Show / Focus ZARA (Ctrl+Shift+Z)',
+        click: () => showOrFocusWindow(),
+      },
+      {
+        label: 'Hide to Background Tray',
+        click: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.hide();
+          }
+        },
+      },
+      { type: 'separator' },
+      {
+        label: 'Quit ZARA Completely',
+        click: () => {
+          forceQuit = true;
+          app.quit();
+        },
+      },
+    ]);
+    tray.setContextMenu(menu);
+    tray.on('double-click', () => showOrFocusWindow());
+    tray.on('click', () => showOrFocusWindow());
+  } catch {
+    // Ignore tray setup errors on headless Linux environments
+  }
 }
 
 function finalizeWindowClose() {
@@ -169,6 +252,18 @@ function createWindow(serverUrl) {
 
   mainWindow.on('close', (ev) => {
     if (closingConfirmed) return;
+    if (!forceQuit && tray) {
+      ev.preventDefault();
+      mainWindow.hide();
+      if (!shownTrayHint) {
+        shownTrayHint = true;
+        showNativeNotification(
+          'ZARA AI ব্যাকগ্রাউন্ডে সচল রয়েছে',
+          'জার্ভিস ইঞ্জিন ব্যাকগ্রাউন্ডে চলছে। আবার খুলতে ট্রে আইকনে ক্লিক করুন বা Ctrl+Shift+Z চাপুন।',
+        );
+      }
+      return;
+    }
     ev.preventDefault();
     if (isShuttingDown) return;
     isShuttingDown = true;
@@ -214,7 +309,10 @@ function createWindow(serverUrl) {
   });
 }
 
-ipcMain.on('zara:request-close', () => {
+ipcMain.on('zara:request-close', (_ev, opts) => {
+  if (opts && opts.forceQuit === true) {
+    forceQuit = true;
+  }
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.close();
   }
@@ -222,6 +320,18 @@ ipcMain.on('zara:request-close', () => {
 
 ipcMain.on('zara:confirm-close', () => {
   finalizeWindowClose();
+});
+
+ipcMain.on('zara:minimize-tray', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.hide();
+  }
+});
+
+ipcMain.on('zara:native-notify', (_ev, payload) => {
+  if (payload && typeof payload === 'object') {
+    showNativeNotification(payload.title, payload.body);
+  }
 });
 
 ipcMain.on('zara:set-window-size', (_ev, mode) => {
@@ -244,6 +354,14 @@ ipcMain.on('zara:set-window-size', (_ev, mode) => {
 });
 
 app.whenReady().then(async () => {
+  if (process.platform === 'win32') {
+    try {
+      app.setAppUserModelId('com.zara.assistant.desktop');
+    } catch {
+      // Ignore if unsupported
+    }
+  }
+
   const allowedPermissions = new Set([
     'media',
     'microphone',
@@ -262,7 +380,19 @@ app.whenReady().then(async () => {
 
   try {
     const serverUrl = await startEmbeddedServer();
+    ensureTray();
     createWindow(serverUrl);
+    try {
+      globalShortcut.register('CommandOrControl+Shift+Z', () => {
+        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && mainWindow.isFocused()) {
+          mainWindow.hide();
+        } else {
+          showOrFocusWindow();
+        }
+      });
+    } catch {
+      // Ignore global shortcut registration conflicts
+    }
   } catch (err) {
     dialog.showErrorBox(
       'ZARA AI Startup Error',
@@ -275,12 +405,28 @@ app.whenReady().then(async () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       const port = process.env.PORT || '3000';
       createWindow(`http://127.0.0.1:${port}`);
+    } else {
+      showOrFocusWindow();
     }
   });
 });
 
+app.on('before-quit', () => {
+  forceQuit = true;
+});
+
+app.on('will-quit', () => {
+  try {
+    globalShortcut.unregisterAll();
+  } catch {
+    // Ignore
+  }
+});
+
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
+  if (forceQuit || !tray) {
+    if (process.platform !== 'darwin') {
+      app.quit();
+    }
   }
 });

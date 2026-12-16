@@ -2,8 +2,9 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { NextFunction, Request, Response } from 'express';
-import { getStore, saveStore } from '../store.js';
+import { getStore, makeId, saveStore } from '../store.js';
 import { isLocalRequest } from '../security.js';
+import type { PairedDeviceRecord } from '../../src/types.js';
 
 const DATA_DIR = process.env.ZARA_DATA_DIR?.trim()
   ? path.resolve(process.env.ZARA_DATA_DIR.trim())
@@ -112,13 +113,19 @@ export function verifyPasscode(rawPasscode: string, clientKey = 'global'): boole
 export interface TokenClaims {
   role: 'host' | 'android';
   sub: string;
+  deviceName?: string;
   exp: number;
 }
 
-export function signRemoteToken(role: 'host' | 'android', subject: string): string {
+export function signRemoteToken(
+  role: 'host' | 'android',
+  subject: string,
+  deviceName?: string,
+): string {
   const claims: TokenClaims = {
     role,
     sub: subject,
+    ...(deviceName ? { deviceName: deviceName.slice(0, 60) } : {}),
     exp: Date.now() + TOKEN_TTL_MS,
   };
   const payload = Buffer.from(JSON.stringify(claims), 'utf-8').toString('base64url');
@@ -141,6 +148,11 @@ export function verifyRemoteToken(token: string): TokenClaims | null {
     const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as TokenClaims;
     if (!claims || typeof claims.exp !== 'number' || claims.exp < Date.now()) return null;
     if (claims.role !== 'host' && claims.role !== 'android') return null;
+    if (claims.sub) {
+      const db = getStore();
+      const matched = (db.remoteAccess.pairedDevices || []).find((d) => d.id === claims.sub);
+      if (matched?.revoked) return null;
+    }
     return claims;
   } catch {
     return null;
@@ -179,15 +191,64 @@ export function createPairingCode(label: string): {
     if (v.expiresAt < now) pairingCodes.delete(k);
   }
   const code = String(crypto.randomInt(100000, 999999));
-  const expiresAt = now + 5 * 60 * 1000; // 5 minutes
-  pairingCodes.set(code, { code, label, expiresAt });
+  const expiresAt = now + 10 * 60 * 1000; // 10 minutes
+  pairingCodes.set(code, { code, label: label.slice(0, 50), expiresAt });
   return { code, label, expiresAt: new Date(expiresAt).toISOString() };
 }
 
-export function consumePairingCode(rawCode: string): boolean {
-  const code = String(rawCode || '').trim();
+export function consumePairingCode(
+  rawCode: string,
+  deviceName = 'Android Phone',
+  channel: PairedDeviceRecord['channel'] = 'direct',
+): { ok: true; device: PairedDeviceRecord } | { ok: false } {
+  const code = String(rawCode || '').replace(/\D/g, '').trim();
   const entry = pairingCodes.get(code);
-  if (!entry) return false;
+  if (!entry) return { ok: false };
   pairingCodes.delete(code);
-  return entry.expiresAt >= Date.now();
+  if (entry.expiresAt < Date.now()) return { ok: false };
+
+  const now = new Date().toISOString();
+  const cleanName = String(deviceName || entry.label || 'Android Phone')
+    .trim()
+    .slice(0, 60) || 'Android Phone';
+  const device: PairedDeviceRecord = {
+    id: makeId('dev'),
+    deviceName: cleanName,
+    role: 'android',
+    channel,
+    pairedAt: now,
+    lastSeenAt: now,
+    revoked: false,
+  };
+  const db = getStore();
+  if (!Array.isArray(db.remoteAccess.pairedDevices)) {
+    db.remoteAccess.pairedDevices = [];
+  }
+  db.remoteAccess.pairedDevices.unshift(device);
+  db.remoteAccess.pairedDevices = db.remoteAccess.pairedDevices.slice(0, 25);
+  saveStore();
+  return { ok: true, device };
+}
+
+export function listPairedDevices(): PairedDeviceRecord[] {
+  const db = getStore();
+  return (db.remoteAccess.pairedDevices || []).filter((d) => !d.revoked);
+}
+
+export function touchPairedDevice(deviceId: string): void {
+  if (!deviceId) return;
+  const db = getStore();
+  const dev = (db.remoteAccess.pairedDevices || []).find((d) => d.id === deviceId && !d.revoked);
+  if (!dev) return;
+  dev.lastSeenAt = new Date().toISOString();
+  saveStore();
+}
+
+export function revokePairedDevice(deviceId: string): boolean {
+  const db = getStore();
+  const dev = (db.remoteAccess.pairedDevices || []).find((d) => d.id === deviceId);
+  if (!dev) return false;
+  dev.revoked = true;
+  saveStore();
+  return true;
 }

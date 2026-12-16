@@ -2,7 +2,13 @@ import type http from 'http';
 import crypto from 'crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 import { getStore, saveStore } from '../store.js';
-import { verifyRemoteToken } from './remoteAuth.js';
+import { isCapacitorOrigin, isLocalIncomingMessage } from '../security.js';
+import { touchPairedDevice, verifyRemoteToken } from './remoteAuth.js';
+import {
+  broadcastEventToRelay,
+  dispatchDeviceActionViaRelay,
+  getRelayConnectedPhones,
+} from './publicRelay.js';
 import type {
   AndroidDeviceActionRecord,
   AndroidDeviceActionType,
@@ -13,9 +19,11 @@ import type {
 
 interface ClientMeta {
   id: string;
+  deviceId?: string;
   ws: WebSocket;
   deviceName: string;
   role: 'host' | 'android';
+  channel: 'public_tunnel' | 'direct';
   connectedAt: string;
   lastSeenAt: string;
 }
@@ -42,13 +50,10 @@ interface PendingDeviceAction {
 
 const pendingDeviceActions = new Map<string, PendingDeviceAction>();
 
-function isLoopbackAddress(addr?: string): boolean {
-  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
-}
-
-function isSameOriginUpgrade(req: http.IncomingMessage): boolean {
+function isSameOriginOrCapacitorUpgrade(req: http.IncomingMessage, hasToken: boolean): boolean {
   const origin = req.headers.origin;
   if (!origin) return true;
+  if (hasToken && isCapacitorOrigin(origin)) return true;
   try {
     const originHost = new URL(origin).host.toLowerCase();
     const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
@@ -66,13 +71,31 @@ export function setRemoteCommandHandler(handler: RemoteCommandHandler): void {
 }
 
 export function getConnectedDevices(): ConnectedRemoteDevice[] {
-  return Array.from(clients.values()).map(({ id, deviceName, role, connectedAt, lastSeenAt }) => ({
-    id,
-    deviceName,
-    role,
-    connectedAt,
-    lastSeenAt,
-  }));
+  const direct = Array.from(clients.values()).map(
+    ({ id, deviceName, role, channel, connectedAt, lastSeenAt }) => ({
+      id,
+      deviceName,
+      role,
+      channel,
+      connectedAt,
+      lastSeenAt,
+    }),
+  );
+  return [...direct, ...getRelayConnectedPhones()];
+}
+
+export function disconnectDeviceById(deviceId: string): void {
+  for (const [clientId, client] of clients.entries()) {
+    if (client.deviceId === deviceId || client.id === deviceId) {
+      try {
+        client.ws.close(1008, 'Device access revoked');
+      } catch {
+        // ignore
+      }
+      clients.delete(clientId);
+    }
+  }
+  broadcastRemoteEvent('devices:updated', { devices: getConnectedDevices() });
 }
 
 export function broadcastRemoteEvent(event: string, data: Record<string, unknown>): void {
@@ -82,6 +105,7 @@ export function broadcastRemoteEvent(event: string, data: Record<string, unknown
       client.ws.send(frame);
     }
   }
+  broadcastEventToRelay(event, data);
 }
 
 export function broadcastIncomingCall(call: WhatsAppCallRecord): void {
@@ -92,7 +116,7 @@ export function broadcastCallUpdated(call: WhatsAppCallRecord): void {
   broadcastRemoteEvent('call:updated', { call });
 }
 
-export function dispatchDeviceActionToAndroid(opts: {
+export async function dispatchDeviceActionToAndroid(opts: {
   action: AndroidDeviceActionType;
   params: Record<string, unknown>;
 }): Promise<{
@@ -109,10 +133,12 @@ export function dispatchDeviceActionToAndroid(opts: {
     : Array.from(clients.values()).filter((c) => c.ws.readyState === WebSocket.OPEN);
 
   if (fallbackTargets.length === 0) {
-    return Promise.resolve({
+    const relayResult = await dispatchDeviceActionViaRelay(opts);
+    if (relayResult) return relayResult;
+    return {
       ok: false,
       summary: 'কোনো সংযুক্ত Android ডিভাইস পাওয়া যায়নি। Android ফোনে ZARA Remote খুলুন।',
-    });
+    };
   }
 
   const requestId = crypto.randomUUID().slice(0, 12);
@@ -148,17 +174,16 @@ export function attachRemoteWebSocketServer(httpServer: http.Server): void {
       return;
     }
 
-    if (!isSameOriginUpgrade(req)) {
+    const token = url.searchParams.get('token')?.trim() || '';
+    const claims = token ? verifyRemoteToken(token) : null;
+
+    if (!isSameOriginOrCapacitorUpgrade(req, Boolean(claims))) {
       socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();
       return;
     }
 
-    const forwarded = req.headers['x-forwarded-for'];
-    const isLocal = !forwarded && isLoopbackAddress(req.socket.remoteAddress);
-    const token = url.searchParams.get('token')?.trim() || '';
-    const claims = token ? verifyRemoteToken(token) : null;
-
+    const isLocal = isLocalIncomingMessage(req);
     if (!isLocal && !claims) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
@@ -168,16 +193,27 @@ export function attachRemoteWebSocketServer(httpServer: http.Server): void {
     const roleParam = url.searchParams.get('role');
     const role: 'host' | 'android' =
       roleParam === 'android' || claims?.role === 'android' ? 'android' : 'host';
-    const deviceName = (url.searchParams.get('device') || (role === 'android' ? 'Android Phone' : 'Host Console')).slice(0, 60);
+    const deviceName = (
+      url.searchParams.get('device') ||
+      claims?.deviceName ||
+      (role === 'android' ? 'Android Phone' : 'Host Console')
+    ).slice(0, 60);
+    const channel: 'public_tunnel' | 'direct' =
+      !isLocal ? 'public_tunnel' : 'direct';
 
     wss.handleUpgrade(req, socket, head, (ws) => {
       const clientId = crypto.randomUUID().slice(0, 10);
       const now = new Date().toISOString();
+      if (claims?.sub) {
+        touchPairedDevice(claims.sub);
+      }
       const meta: ClientMeta = {
         id: clientId,
+        deviceId: claims?.sub,
         ws,
         deviceName,
         role,
+        channel,
         connectedAt: now,
         lastSeenAt: now,
       };

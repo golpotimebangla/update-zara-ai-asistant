@@ -19,12 +19,21 @@ import type {
   VoiceName,
 } from '../../src/types.js';
 
+export interface ZaraToolProgressEvent {
+  stage: string;
+  detail: string;
+  progressPct?: number;
+  speakHint?: string;
+}
+
 export interface ZaraToolExecutionContext {
   requestedBy?: string;
-  channelType?: 'web' | 'remote_ws' | 'remote_http' | 'whatsapp_external';
+  channelType?: 'web' | 'remote_ws' | 'remote_http' | 'whatsapp_external' | 'autonomous';
   senderPhone?: string;
   /** Asks the user (Approve / Deny dialog) before a sensitive tool runs from web chat or live voice. */
   requestApproval?: (tool: string, summary: string) => Promise<boolean>;
+  /** Real-time progress callback emitted while long-running tools execute. */
+  onProgress?: (event: ZaraToolProgressEvent) => void;
   /** Extra tool groups of the agent that is chatting, e.g. ['youtube']. */
   toolkits?: string[];
 }

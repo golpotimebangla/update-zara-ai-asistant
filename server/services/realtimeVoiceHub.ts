@@ -12,15 +12,13 @@ import { getStore } from '../store.js';
 import { resolveFemaleTtsVoice } from './femaleTts.js';
 import { verifyRemoteToken } from './remoteAuth.js';
 import { getToolkitDeclarations, getToolkitGuide } from './toolkits.js';
+import { isCapacitorOrigin, isLocalIncomingMessage } from '../security.js';
 import { buildZaraSystemInstruction, executeZaraToolAsync } from './zaraExecutor.js';
 
-function isLoopbackAddress(addr?: string): boolean {
-  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
-}
-
-function isSameOriginUpgrade(req: http.IncomingMessage): boolean {
+function isSameOriginOrNativeUpgrade(req: http.IncomingMessage, hasToken: boolean): boolean {
   const origin = req.headers.origin;
   if (!origin) return true;
+  if (hasToken && isCapacitorOrigin(origin)) return true;
   try {
     const originHost = new URL(origin).host.toLowerCase();
     const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
@@ -42,16 +40,17 @@ export function attachRealtimeVoiceWebSocketServer(httpServer: http.Server): voi
       return;
     }
 
-    if (!isSameOriginUpgrade(req)) {
+    const token = url.searchParams.get('token')?.trim() || '';
+    const validToken = Boolean(token && verifyRemoteToken(token));
+
+    if (!isSameOriginOrNativeUpgrade(req, validToken)) {
       socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();
       return;
     }
 
-    const forwarded = req.headers['x-forwarded-for'];
-    const isLocal = !forwarded && isLoopbackAddress(req.socket.remoteAddress);
-    const token = url.searchParams.get('token')?.trim() || '';
-    if (!isLocal && (!token || !verifyRemoteToken(token))) {
+    const isLocal = isLocalIncomingMessage(req);
+    if (!isLocal && !validToken) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
       return;
